@@ -68,6 +68,8 @@ CALCS: list[CalcSpec] = [
               F("pue", "Target PUE", 1.4),
               F("area_method", "Area method", electrical.AREA_METHODS[0], kind="choice",
                 choices=electrical.AREA_METHODS),
+              F("containment", "Aisle containment", electrical.CONTAINMENT[0], kind="choice",
+                choices=electrical.CONTAINMENT),
               F("rack_w_mm", "Rack width", 600.0, "mm", nec=610.0),
               F("rack_d_mm", "Rack depth", 1200.0, "mm", nec=1070.0),
               F("racks_per_row", "Racks per row (max.)", 10, kind="int"),

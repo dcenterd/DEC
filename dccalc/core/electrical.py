@@ -145,11 +145,39 @@ def power_basics(known: str, value: float, phase: str, voltage: float, pf: float
 # 2. IT load, PUE and energy
 # ===========================================================================
 AREA_METHODS = ["From rack layout", "Fixed area per rack"]
+CONTAINMENT = ["Cold aisle (CAC)", "Hot aisle (HAC)", "Chimney cabinets", "None"]
+
+
+def _containment_notes(r: Result, containment: str, kw_per_rack: float) -> None:
+    """Design notes that depend on the containment type (both area methods)."""
+    if containment == CONTAINMENT[0]:
+        r.general_note("Cold-aisle containment: the open room runs at return (hot) temperature, so "
+                       "equipment outside the containment (UPS, PDUs, lighting, people) sits in warm "
+                       "air, and a cooling failure leaves only the small cold-aisle volume as buffer. "
+                       "Cheap to retrofit on a raised floor.")
+    elif containment == CONTAINMENT[1]:
+        r.general_note("Hot-aisle containment: the open room stays at supply temperature (more "
+                       "thermal ride-through, comfortable for staff) and return air goes to the "
+                       "CRAH/CRAC through a ceiling plenum or in-row coolers. Hot aisles can reach "
+                       "40-45 °C: plan maintenance access and check sprinkler / detection coverage "
+                       "inside the enclosure (NFPA 75/76, local fire code).")
+    elif containment == CONTAINMENT[2]:
+        r.general_note("Chimney cabinets: each rack's exhaust is ducted to a ceiling return "
+                       "plenum, so the whole room is at supply temperature. Needs a ceiling "
+                       "plenum, rear doors sealed, and fan-assisted chimneys above about 10-15 kW/rack.")
+    else:
+        msg = ("No containment: hot and cold air mix, raising server inlet temperatures and "
+               "lowering the cooling return ΔT, which costs cooling capacity and PUE.")
+        if kw_per_rack > 5:
+            r.warn(msg + f" At {fmt(kw_per_rack)} kW/rack, containment (CAC, HAC or chimneys) "
+                   "is strongly recommended.")
+        else:
+            r.general_note(msg)
 
 
 def _rack_layout(r: Result, racks: int, w_mm: float, d_mm: float, per_row: int, cold_mm: float,
                  hot_mm: float, end_mm: float, perim_mm: float, support_pct: float,
-                 weight_kg: float) -> float:
+                 weight_kg: float, containment: str = CONTAINMENT[0]) -> float:
     """Hot/cold-aisle hall layout: rows face each other across cold aisles, backs share hot
     aisles. Returns the white-space area in m²."""
     w, d, wc, wh, we, wp = (x / 1000 for x in (w_mm, d_mm, cold_mm, hot_mm, end_mm, perim_mm))
@@ -211,8 +239,31 @@ def _rack_layout(r: Result, racks: int, w_mm: float, d_mm: float, per_row: int, 
         r.warn("Aisles narrower than about 0.9-1.0 m may not meet working-space / egress rules "
                "(e.g. NEC 110.26 0.9-1.2 m in front of equipment, local fire code exit widths).")
 
+    # rows whose backs face a wall have no shared hot aisle: row 1 always, the last row when N is even
+    edge_rows = [0] + ([n_rows - 1] if n_rows % 2 == 0 and n_rows > 1 else [])
+    edge_racks = sum(min(per_row, racks - i * per_row) for i in edge_rows)
+    r.section(f"Containment: {containment}")
+    if containment == CONTAINMENT[0]:
+        r.step("Contained cold aisles (a lone/last row against the wall gets a one-sided enclosure)",
+               "n = n_cold", f"{n_cold}", n_cold, "aisles")
+        r.step("Containment length", "L_c = n_cold × L_row", f"{n_cold} × {fmt(row_len)}",
+               n_cold * row_len, "m")
+    elif containment == CONTAINMENT[1]:
+        r.step("Contained hot aisles (backs facing each other)", "n = n_hot", f"{n_hot}", n_hot, "aisles")
+        r.step("Containment length", "L_c = n_hot × L_row", f"{n_hot} × {fmt(row_len)}",
+               n_hot * row_len, "m")
+        r.step("Rows with their backs to a wall (no shared hot aisle)",
+               "row 1, plus row N if N is even", f"N = {n_rows}", len(edge_rows), "rows")
+        r.note(f"{edge_racks} rack(s) in {len(edge_rows)} wall-side row(s) exhaust towards the wall: "
+               "fit chimney ducts on those racks, or enclose the space between rack backs and the "
+               "wall as a one-sided hot aisle (then size the wall clearance as a hot aisle, "
+               f"≥ {fmt(hot_mm)} mm).")
+    elif containment == CONTAINMENT[2]:
+        r.step("Chimney ducts (one per rack)", "n = racks", f"{racks}", racks, "pcs")
+
     r.chart("layout", "Hall layout (plan)", hall_l=hall_l, hall_w=hall_w, rows=n_rows,
-            per_row=per_row, racks=racks, w=w, d=d, wc=wc, wh=wh, we=we, wp=wp)
+            per_row=per_row, racks=racks, w=w, d=d, wc=wc, wh=wh, we=we, wp=wp,
+            containment=containment)
     parts = [("Racks", racks * foot, "s1"),
              ("Cold aisles", n_cold * wc * row_len, "s3"),
              ("Hot aisles", n_hot * wh * row_len, "s2"),
@@ -224,8 +275,18 @@ def _rack_layout(r: Result, racks: int, w_mm: float, d_mm: float, per_row: int, 
     r.out("hall_size", "Hall size (L × W)", f"{fmt(hall_l)} × {fmt(hall_w)} m")
     r.out("rows", "Rack rows", n_rows)
     r.out("floor_kpa", "Average floor load", kpa_avg, "kPa")
-    r.add_bom("Aisle containment (roof panels + doors both ends)", n_cold, "aisles",
-              f"cold aisle {fmt(row_len)} m × {fmt(cold_mm)} mm (or contain the {n_hot} hot aisle(s))", "IT")
+    if containment == CONTAINMENT[0]:
+        r.add_bom("Cold-aisle containment (roof panels + doors both ends)", n_cold, "aisles",
+                  f"{fmt(row_len)} m × {fmt(cold_mm)} mm each", "IT")
+    elif containment == CONTAINMENT[1]:
+        if n_hot:
+            r.add_bom("Hot-aisle containment (roof panels + doors both ends)", n_hot, "aisles",
+                      f"{fmt(row_len)} m × {fmt(hot_mm)} mm each, ducted to ceiling return plenum", "IT")
+        r.add_bom("Rack chimney ducts for wall-side rows (or wall-side hot-aisle enclosure)",
+                  edge_racks, "pcs", f"{len(edge_rows)} row(s) with backs to the wall", "IT")
+    elif containment == CONTAINMENT[2]:
+        r.add_bom("Rack chimney ducts (vertical exhaust)", racks, "pcs",
+                  f"{fmt(w_mm)} mm racks, sealed rear doors, to ceiling return plenum", "IT")
     r.add_bom("Blanking panels (1U)", racks * 10, "pcs", "≈ 10 per rack, fill every empty U", "IT")
     return area
 
@@ -238,7 +299,7 @@ def it_load(racks: int, kw_per_rack: float, diversity: float, growth_pct: float,
             cold_aisle_mm: float = 1200.0, hot_aisle_mm: float = 1000.0,
             end_aisle_mm: float = 1200.0, perimeter_mm: float = 1000.0,
             support_pct: float = 20.0, rack_weight_kg: float = 1000.0,
-            std: str = "IEC") -> Result:
+            containment: str = CONTAINMENT[0], std: str = "IEC") -> Result:
     if racks <= 0 or kw_per_rack <= 0:
         raise ValueError("Racks and kW/rack must be > 0")
     layout = area_method == AREA_METHODS[0]
@@ -250,6 +311,8 @@ def it_load(racks: int, kw_per_rack: float, diversity: float, growth_pct: float,
         raise ValueError("Area per rack must be > 0")
     if pue < 1:
         raise ValueError("PUE cannot be below 1.0")
+    if containment not in CONTAINMENT:
+        raise ValueError(f"Containment must be one of: {', '.join(CONTAINMENT)}")
     r = Result("IT Load, Rack Power, PUE & Energy", std)
     r.inp("Number of racks", racks)
     r.inp("Average design load per rack", kw_per_rack, "kW")
@@ -257,6 +320,7 @@ def it_load(racks: int, kw_per_rack: float, diversity: float, growth_pct: float,
     r.inp("Growth / future margin", growth_pct, "%")
     r.inp("Target PUE", pue)
     r.inp("Area method", area_method)
+    r.inp("Aisle containment", containment)
     if layout:
         r.inp("Rack width × depth", f"{fmt(rack_w_mm)} × {fmt(rack_d_mm)}", "mm")
         r.inp("Racks per row (max.)", racks_per_row)
@@ -292,7 +356,8 @@ def it_load(racks: int, kw_per_rack: float, diversity: float, growth_pct: float,
 
     if layout:
         area = _rack_layout(r, racks, rack_w_mm, rack_d_mm, racks_per_row, cold_aisle_mm,
-                            hot_aisle_mm, end_aisle_mm, perimeter_mm, support_pct, rack_weight_kg)
+                            hot_aisle_mm, end_aisle_mm, perimeter_mm, support_pct, rack_weight_kg,
+                            containment)
         r.section("Power density")
     else:
         r.section("Space & density")
@@ -348,8 +413,12 @@ def it_load(racks: int, kw_per_rack: float, diversity: float, growth_pct: float,
     r.add_bom("IT racks (42–48U)", racks, "pcs", f"{fmt(kw_per_rack)} kW design each", "IT")
     r.add_bom("Rack PDUs (A+B feed)", racks * 2 * pdus_per_feed, "pcs",
               f"{pdu_rating} A {pdu_phase} {fmt(pdu_voltage)} V, metered/switched", "IT")
-    if not layout:
-        r.add_bom("Hot/cold-aisle containment", area, "m²", "white-space area served", "IT")
+    if not layout and containment == CONTAINMENT[2]:
+        r.add_bom("Rack chimney ducts (vertical exhaust)", racks, "pcs", "to ceiling return plenum", "IT")
+    elif not layout and containment != CONTAINMENT[3]:
+        r.add_bom(f"{containment.split(' (')[0]} containment", area, "m²",
+                  "white-space area served (use 'From rack layout' for aisle counts)", "IT")
+    _containment_notes(r, containment, kw_per_rack)
     rpp = math.ceil(racks / 20)
     r.add_bom("Remote power panels / floor PDUs (A+B)", 2 * rpp, "pcs",
               f"≈ 20 racks each, {fmt(min(racks, 20) * kw_per_rack / 0.9 / pf, 0)} kVA at 90 % loading "

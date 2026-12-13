@@ -343,6 +343,43 @@ class RackLayoutTests(unittest.TestCase):
         self.assertAlmostEqual(electrical.it_load(**args).value("area_m2"), 75.0)
 
 
+    def _bom(self, r):
+        return {b.item: b for b in r.bom}
+
+    @staticmethod
+    def _qty(b):
+        return b.qty
+
+    def test_containment_options(self):
+        args = default_values(next(c for c in CALCS if c.id == "load"))
+        self.assertEqual(args["containment"], electrical.CONTAINMENT[0])
+        areas = set()
+        # 100 racks, 10 rows: 5 cold aisles, 4 hot aisles, rows 1 and 10 back onto walls
+        for c, item, qty in ((0, "Cold-aisle containment (roof panels + doors both ends)", 5),
+                             (1, "Hot-aisle containment (roof panels + doors both ends)", 4),
+                             (1, "Rack chimney ducts for wall-side rows (or wall-side hot-aisle enclosure)", 20),
+                             (2, "Rack chimney ducts (vertical exhaust)", 100)):
+            args.update(containment=electrical.CONTAINMENT[c])
+            r = electrical.it_load(**args)
+            areas.add(round(r.value("area_m2"), 6))
+            self.assertIn(item, self._bom(r))
+            self.assertEqual(self._qty(self._bom(r)[item]), qty)
+        self.assertEqual(len(areas), 1)  # containment does not change the hall size
+        # 25 racks, 3 rows: one hot aisle, only row 1 backs onto a wall
+        args.update(racks=25, containment=electrical.CONTAINMENT[1])
+        bom = self._bom(electrical.it_load(**args))
+        self.assertEqual(self._qty(bom["Hot-aisle containment (roof panels + doors both ends)"]), 1)
+        self.assertEqual(self._qty(bom["Rack chimney ducts for wall-side rows (or wall-side hot-aisle "
+                                       "enclosure)"]), 10)
+        # no containment: no containment BOM line, and a warning above 5 kW/rack
+        args.update(containment=electrical.CONTAINMENT[3])
+        r = electrical.it_load(**args)
+        self.assertFalse([k for k in self._bom(r) if "ontainment" in k or "himney" in k])
+        self.assertTrue(any("No containment" in w for w in r.warnings))
+        with self.assertRaises(ValueError):
+            electrical.it_load(**dict(args, containment="Hot"))
+
+
 class RackCapacityTests(unittest.TestCase):
     def _rack(self, **kw):
         base = {"name": "T", "capacity_kw": 10.0, "rack_u": 42, "pdus_per_feed": 1, "dual_feed": True,

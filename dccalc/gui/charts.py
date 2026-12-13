@@ -312,6 +312,7 @@ class Chart(tk.Canvas):
 
 
 COLD_FILL, HOT_FILL, RACK_FILL = "#d6e6fa", "#fde0cf", "#3b4a5c"
+CONTAIN_LINE, CHIMNEY_FILL = "#1f2a36", "#e8742c"
 
 
 def _draw_layout(self, w: int, h: int) -> None:
@@ -335,6 +336,16 @@ def _draw_layout(self, w: int, h: int) -> None:
         self.create_rectangle(x0, y0, x1, y1, **kw)
         return x0, y0, x1, y1
 
+    contain = sp.get("containment", "")
+    cac, hac, chim = contain.startswith("Cold"), contain.startswith("Hot"), contain.startswith("Chimney")
+
+    def aisle(v0, aw, cold):
+        enclosed = (cold and cac) or (not cold and hac)
+        box = rect(we, v0, L - we, v0 + aw, fill=COLD_FILL if cold else HOT_FILL,
+                   outline=CONTAIN_LINE if enclosed else "", width=2 if enclosed else 1)
+        self.hits.append((box, f"{'Cold' if cold else 'Hot'} aisle: {fmt(aw * 1000)} mm wide"
+                          + (" (contained)" if enclosed else "")))
+
     rect(0, 0, L, B, fill="#f7f9fb", outline=INK2, width=2)
     v = wp
     placed = 0
@@ -342,23 +353,31 @@ def _draw_layout(self, w: int, h: int) -> None:
         if i > 0:  # aisle before this row: cold between fronts (odd gaps), hot between backs
             cold = i % 2 == 1
             aw = wc if cold else wh
-            box = rect(we, v, L - we, v + aw, fill=COLD_FILL if cold else HOT_FILL, outline="")
-            self.hits.append((box, f"{'Cold' if cold else 'Hot'} aisle: {fmt(aw * 1000)} mm wide"))
+            aisle(v, aw, cold)
             v += aw
         n_here = min(per_row, racks - placed)
+        # even rows (0-based) have their back towards the previous wall/aisle, odd rows the next
+        back_top = i % 2 == 0
+        wall_side = i == 0 or (i == rows - 1 and rows % 2 == 0)
+        ch = rd * 0.22  # chimney marker depth
         for j in range(per_row):
             u = we + j * rw
             if j < n_here:
                 rect(u, v, u + rw, v + rd, fill=RACK_FILL, outline=SURFACE)
+                if chim or (hac and wall_side):
+                    v0 = v if back_top else v + rd - ch
+                    rect(u + rw * 0.2, v0, u + rw * 0.8, v0 + ch, fill=CHIMNEY_FILL, outline="")
             else:
                 rect(u, v, u + rw, v + rd, fill="", outline=INK2, dash=(2, 2))
         box = rect(we, v, we + per_row * rw, v + rd, fill="", outline="")
-        self.hits.append((box, f"Row {i + 1}: {n_here} rack(s), {fmt(per_row * rw)} m long"))
+        tip = f"Row {i + 1}: {n_here} rack(s), {fmt(per_row * rw)} m long"
+        if hac and wall_side:
+            tip += " — back to the wall: chimneys or wall-side enclosure"
+        self.hits.append((box, tip))
         placed += n_here
         v += rd
     if rows % 2 == 1:  # last row faces the wall: its cold aisle
-        box = rect(we, v, L - we, v + wc, fill=COLD_FILL, outline="")
-        self.hits.append((box, f"Cold aisle: {fmt(wc * 1000)} mm wide"))
+        aisle(v, wc, True)
     # dimensions
     x1 = ox + span_x * k
     y1 = oy + span_y * k
@@ -368,10 +387,16 @@ def _draw_layout(self, w: int, h: int) -> None:
                      font=("TkDefaultFont", 9, "bold"))
     # legend
     lx, ly = 14, h - 12
-    for fill, outline, txt in ((RACK_FILL, RACK_FILL, "Rack"), (COLD_FILL, COLD_FILL, "Cold aisle"),
-                               (HOT_FILL, HOT_FILL, "Hot aisle"), ("", INK2, "Free position")):
+    legend = [(RACK_FILL, RACK_FILL, "Rack"), (COLD_FILL, COLD_FILL, "Cold aisle"),
+              (HOT_FILL, HOT_FILL, "Hot aisle"), ("", INK2, "Free position")]
+    if cac or hac:
+        legend.append(("", CONTAIN_LINE, "Contained"))
+    if chim or hac:
+        legend.append((CHIMNEY_FILL, CHIMNEY_FILL, "Chimney"))
+    for fill, outline, txt in legend:
         self.create_rectangle(lx, ly - 5, lx + 12, ly + 5, fill=fill, outline=outline,
-                              dash=(2, 2) if not fill else None)
+                              dash=(2, 2) if txt == "Free position" else None,
+                              width=2 if txt == "Contained" else 1)
         t = self.create_text(lx + 16, ly, text=txt, anchor="w", fill=INK, font=("TkDefaultFont", 8))
         lx = self.bbox(t)[2] + 12
     self.hits.append(((ox, oy, x1, y1), f"Hall {fmt(L)} × {fmt(B)} m = {fmt(L * B)} m² (rows + aisles)"))

@@ -53,6 +53,12 @@ HELP: dict[str, str] = {
                           "including its share of aisles (2–3 m² typical).",
     "load.area_method": "From rack layout: the hall is laid out from rack size, rows and aisle "
                         "widths. Fixed area per rack: area = racks × the value below.",
+    "load.containment": "Cold aisle (CAC): enclose the aisles between rack fronts; the room runs "
+                        "warm. Hot aisle (HAC): enclose the aisles between rack backs and return "
+                        "the hot air via a ceiling plenum or in-row coolers; the room stays cool. "
+                        "Rows backing onto a wall have no shared hot aisle and need chimneys or a "
+                        "wall-side enclosure. Chimney cabinets: a duct on every rack. "
+                        "None: open hall (low density only).",
     "load.rack_w_mm": "Rack (cabinet) width: 600 mm standard, 750-800 mm for network racks with "
                       "cable management. US: 24 in = 610 mm.",
     "load.rack_d_mm": "Rack depth: 1000-1200 mm for servers (1070 mm = 42 in); deeper racks give "

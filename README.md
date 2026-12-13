@@ -78,7 +78,7 @@ python3 -m unittest -v
 | Tab | What it calculates |
 |---|---|
 | Power | kW ↔ kVA ↔ kVAR ↔ A (1φ, 3φ, DC, HP), phase angle, PF-correction capacitor kVAR and µF |
-| IT Load | racks × kW/rack, diversity, growth, PUE/DCiE, area and W/m², rack PDU rating, annual kWh, cost, CO₂ |
+| IT Load | racks × kW/rack, diversity, growth, PUE/DCiE, area and W/m², aisle containment (cold aisle, hot aisle, chimney cabinets or none), rack PDU rating, annual kWh, cost, CO₂ |
 | Racks | equipment per rack → load vs capacity, U used, A+B PDU current normal and on loss of a feed, outlet banks, failover explanation and 50 % A/B split |
 | UPS | required kVA, modules for N / N+1 / N+2 / 2N / 2(N+1), loading, failure loading, losses/heat, input kVA and current |
 | Battery | energy, cells per string, end voltage, max DC current, W/cell (IEEE 485 method), Ah, strings, VRLA room ventilation (IEC 62485-2); number of batteries counted from the entered voltage per battery (12 V VRLA, 32 V Li-ion module…); or installed battery → autonomy (number × V × Ah × strings → runtime at load, new and end of life; required autonomy optional, gives max kW for that time) |
