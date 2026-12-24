@@ -48,6 +48,6 @@ body:
     id: version
     attributes:
       label: Version and system
-      placeholder: "e.g. v0.9.0, Windows 11 (.exe)  /  Ubuntu 24.04, Python 3.12"
+      placeholder: "e.g. v0.10.0, Windows 11 (.exe)  /  Ubuntu 24.04, Python 3.12"
     validations:
       required: true
