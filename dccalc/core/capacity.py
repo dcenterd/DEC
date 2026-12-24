@@ -17,7 +17,7 @@ Non-IT model (all linear in the IT load P, so every limit has a closed form):
     UPS input           P_in   = P × (1 + d) / η        η = UPS efficiency
     Heat to remove      Q      = h × P + L              h = (1 + d) / η, L = lighting
     Cooling electrical  P_cool = Q / COP
-    Facility total      P_tot  = a × P + b
+    Total load          P_tot  = a × P + b
                         a = h × (1 + 1/COP)
                         b = L × (1 + 1/COP) + other
 """
@@ -95,7 +95,7 @@ def capacity_plan(
         if v <= 0:
             raise ValueError(f"{name} must be > 0")
     for name, v in (("Diversity", diversity), ("IT PF", it_pf), ("UPS PF", ups_pf),
-                    ("Generator PF", gen_pf), ("Facility PF", facility_pf)):
+                    ("Generator PF", gen_pf), ("Total load PF", facility_pf)):
         if not 0 < v <= 1:
             raise ValueError(f"{name} must be between 0 and 1")
     if ups_type == "Modular" and ups_modules_per_frame <= 0:
@@ -200,7 +200,7 @@ def capacity_plan(
     r.section("Non-IT load model")
     h = r.step("Heat per kW of IT (UPS input)", "h = (1 + d) / η", f"h = (1 + {d}) / {eta}",
                (1 + d) / eta, "kW/kW")
-    a = r.step("Facility kW per kW of IT (incl. ≈1.5 % transformer, switchgear and cable losses)",
+    a = r.step("Total load kW per kW of IT (incl. ≈1.5 % transformer, switchgear and cable losses)",
                "a = h × (1 + 1/COP) × 1.015", f"a = {fmt(h)} × (1 + 1/{fmt(cop)}) × 1.015",
                h * (1 + 1 / cop) * 1.015, "kW/kW")
     b = r.step("Fixed non-IT load", "b = (L × (1 + 1/COP) + other) × 1.015",
@@ -208,7 +208,7 @@ def capacity_plan(
                (lighting_kw * (1 + 1 / cop) + other_kw) * 1.015, "kW")
     r.note("P_total = a × P_IT + b. Heat Q = h × P_IT + lighting; cooling electrical = Q / COP.")
     r.note("'Other' loads (BMS, security, offices, generator block heaters, humidifiers) are "
-           "counted in facility power but not in white-space heat.")
+           "counted in the total load but not in white-space heat.")
 
     # ---------------------------------------------------------------- cooling
     r.section(f"Cooling — N+{cool_redundant}")
@@ -244,7 +244,7 @@ def capacity_plan(
     t_kva = r.step("Usable transformer kVA", "S_tr = (transformers carrying load) × S_unit × loading",
                    f"S_tr = ({n_tr_s}) × {fmt(tr_unit_kva)} × {fmt(tr_max_loading_pct)}/100",
                    n_tr * tr_unit_kva * tr_max_loading_pct / 100, "kVA")
-    t_kw = r.step("Usable transformer kW", "P_tr = S_tr × PF_facility",
+    t_kw = r.step("Usable transformer kW", "P_tr = S_tr × PF_total",
                   f"P_tr = {fmt(t_kva)} × {facility_pf}", t_kva * facility_pf, "kW")
     lim_tr = r.step("IT capacity of the transformers", "P_max,tr = (P_tr − b) / a",
                     f"P_max,tr = ({fmt(t_kw)} − {fmt(b)}) / {fmt(a)}", max(0.0, (t_kw - b) / a), "kW")
@@ -254,14 +254,14 @@ def capacity_plan(
               "Generator": lim_gen, "Transformer": lim_tr}
     limiting = min(limits, key=limits.get)
     p_max = limits[limiting]
-    r.section("Facility capacity")
+    r.section("Site capacity")
     r.step("Maximum IT load", "P_IT,max = min(all component limits)",
            "min(" + ", ".join(f"{k} {fmt(v)}" for k, v in limits.items()) + ")", p_max, "kW")
     r.note(f"Limiting component: {limiting}.")
     nonit_max = r.step("Non-IT load at maximum IT", "P_nonIT = (a − 1) × P_IT,max + b",
                        f"P_nonIT = ({fmt(a)} − 1) × {fmt(p_max)} + {fmt(b)}", (a - 1) * p_max + b, "kW")
     tot_max = p_max + nonit_max
-    r.step("Facility load at maximum IT", "P_total = P_IT,max + P_nonIT",
+    r.step("Total load at maximum IT", "P_total = P_IT,max + P_nonIT",
            f"P_total = {fmt(p_max)} + {fmt(nonit_max)}", tot_max, "kW")
 
     r.section("Loading and headroom at design IT load")
@@ -283,7 +283,7 @@ def capacity_plan(
     r.step("Non-IT load", "P_nonIT = UPS + dist + cooling + lighting + other + upstream losses",
            f"{fmt(ups_loss)} + {fmt(dist_loss)} + {fmt(cool_el)} + {fmt(lighting_kw)} + "
            f"{fmt(other_kw)} + {fmt(upstream)}", nonit, "kW")
-    r.step("Facility load", "P_total = P_IT + P_nonIT", f"{fmt(p_design)} + {fmt(nonit)}", total, "kW")
+    r.step("Total load", "P_total = P_IT + P_nonIT", f"{fmt(p_design)} + {fmt(nonit)}", total, "kW")
     pue = r.step("Design-point PUE (power ratio; annual PUE uses energy, ISO/IEC 30134-2)",
                  "PUE = P_total / P_IT", f"{fmt(total)} / {fmt(p_design)}",
                  total / p_design, "")
@@ -313,22 +313,22 @@ def capacity_plan(
     r.out("limiting", "Limiting component", limiting)
     r.out("it_headroom_kw", "IT headroom (max − design)", p_max - p_design, "kW")
     r.out("nonit_kw", "Non-IT load at design", nonit, "kW")
-    r.out("total_kw", "Facility load at design", total, "kW")
+    r.out("total_kw", "Total load at design", total, "kW")
     r.out("pue", "PUE at design", pue)
     r.out("nonit_max_kw", "Non-IT load at maximum IT", nonit_max, "kW")
-    r.out("total_max_kw", "Facility load at maximum IT", tot_max, "kW")
+    r.out("total_max_kw", "Total load at maximum IT", tot_max, "kW")
     for comp, v in limits.items():
         r.out(f"lim_{keys[comp]}", f"IT limit — {comp}", v, "kW")
     r.chart("bars", "IT capacity each component allows", unit="kW IT",
             items=[(comp, v, "critical" if comp == limiting else "s1") for comp, v in limits.items()],
             limits=[(p_design, "design IT")])
-    r.chart("bars", "Facility load at design", unit="kW",
+    r.chart("bars", "Total load at design", unit="kW",
             items=[(lbl, v, role) for lbl, v, role in (
                 ("IT", p_design, "s1"), ("Cooling plant", cool_el, "s2"), ("UPS losses", ups_loss, "s2"),
                 ("Distribution losses", dist_loss, "s2"), ("Lighting + other", lighting_kw + other_kw, "s2"),
-                ("Upstream losses", upstream, "s2"), ("Facility total", total, "s3")) if v > 0])
+                ("Upstream losses", upstream, "s2"), ("Total load", total, "s3")) if v > 0])
     if p_design > p_max:
-        r.warn(f"Design IT load {fmt(p_design)} kW exceeds the facility capacity "
+        r.warn(f"Design IT load {fmt(p_design)} kW exceeds the site capacity "
                f"{fmt(p_max)} kW (limited by {limiting}).")
 
     # ---------------------------------------------------------------- BOM

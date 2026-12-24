@@ -408,7 +408,7 @@ def convert(value: float, unit: str, voltage: float = 400.0, pf: float = 0.9,
         if v <= 0:
             raise ValueError("Value must be > 0")
         pue = v if unit == "PUE" else 100 / v
-        r.step("PUE", "PUE = facility energy / IT energy", "", pue, "")
+        r.step("PUE", "PUE = total energy / IT energy", "", pue, "")
         r.step("DCiE", "DCiE = 100 / PUE", "", 100 / pue, "%")
         r.step("Overhead per kW of IT", "non-IT = PUE − 1", "", (pue - 1) * 1000, "W per kW IT")
     return r

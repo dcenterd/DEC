@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch ZCALC, the Datacenter Engineering Calculator GUI."""
+"""Launch DEC, the Datacenter Engineering Calculator GUI."""
 
 from dccalc.gui.app import main
 

@@ -280,7 +280,7 @@ SECTIONS = [
       ("tr_units", "Transformers installed", "", "int", None),
       ("tr_redundancy", "Redundancy", "", "choice", cap.TR_REDUNDANCY),
       ("tr_max_loading_pct", "Transformer max loading", "%", "float", None),
-      ("facility_pf", "Facility power factor", "", "float", None)]),
+      ("facility_pf", "Total load power factor", "", "float", None)]),
     ("other", "Other non-IT load", [],
      [("lighting_kw", "Lighting (white space)", "kW", "float", None),
       ("other_kw", "Other (BMS, security, offices)", "kW", "float", None)]),
@@ -499,7 +499,9 @@ class CapacityTab(ttk.Frame):
             if src in tabs and skey in tabs[src].vars:
                 self.vars[dkey].set(tabs[src].vars[skey].get())
         self.calculate(quiet=True)
-        self.app.status("Copied racks, kW/rack, diversity, COP and UPS efficiency from the design tabs.")
+        mixed = "load" in tabs and tabs["load"].vars["rack_types"].get()
+        self.app.status("Copied racks, kW/rack, diversity, COP and UPS efficiency from the design tabs."
+                        + (" The racks differ: kW/rack is their average, so check the rack PDU for the largest rack." if mixed else ""))
 
     def apply_standard(self, old: str, new: str):
         """Swap IEC/NEC defaults the user left unchanged, and rebuild the PDU/transformer shapes."""
@@ -605,7 +607,7 @@ class CapacityTab(ttk.Frame):
             if i < 3:
                 c.create_line(x + slot / 2 + 34, 53, x + slot * 1.5 - 34, 53, arrow="last", fill="#999")
         summary = (f"Design IT {fmt(res.value('it_design_kw'))} kW   ·   Max IT {fmt(res.value('it_max_kw'))} kW   ·   "
-                   f"Non-IT {fmt(res.value('nonit_kw'))} kW   ·   Facility {fmt(res.value('total_kw'))} kW   ·   "
+                   f"Non-IT {fmt(res.value('nonit_kw'))} kW   ·   Total load {fmt(res.value('total_kw'))} kW   ·   "
                    f"PUE {fmt(res.value('pue'), 2)}")
         c.create_text(width / 2, 172, text=summary, font=("TkDefaultFont", 10, "bold"),
                       fill="#c62828" if res.warnings else "#0b3d91")

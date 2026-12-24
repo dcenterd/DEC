@@ -235,7 +235,8 @@ class CoolingTests(unittest.TestCase):
         r = cooling.heat_load(100, 0, 0, 0, 0, 0, 0, 0, 12, 50, 0, 6, 4, 0)
         self.assertAlmostEqual(r.value("airflow_m3h"), 100 / (1.2 * 1.005 * 12) * 3600, places=1)
         self.assertAlmostEqual(r.value("cool_tr"), 100 / 3.516853, places=3)
-        self.assertAlmostEqual(r.value("chw_ls"), 100 / (4.186 * 6), places=4)
+        # the water also removes the cooling-unit fan heat (2.7 %)
+        self.assertAlmostEqual(r.value("chw_ls"), 102.7 / (4.186 * 6), places=4)
 
     def test_rh_from_dew_point(self):
         self.assertAlmostEqual(cooling.rh_from_dewpoint(25, 15), 53.8, delta=0.2)

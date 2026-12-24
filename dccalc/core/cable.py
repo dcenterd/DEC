@@ -34,18 +34,40 @@ def _vd(i: float, length: float, area: float, pf: float, phase: str, t_cond: flo
     return k * i * length * (r_ohm_m * pf + x_ohm_m * sin), r_ohm_m, x_ohm_m
 
 
+MAX_FEEDERS = 12  # most separate feeders tried in automatic mode
+
+
 def cable_sizing(load_kw: float, pf: float, voltage: float, phase: str, length_m: float,
                  method: str, ambient_c: float, grouped: int, max_vd_pct: float,
                  parallel_runs: int, fault_ka: float, clear_time_s: float,
                  continuous: bool = True, raceway: str = NEC_RACEWAYS[0],
                  neutral_loaded: bool = False, terminal_c: str = "Auto (NEC 110.14(C))",
-                 std: str = "IEC") -> Result:
+                 feeders: int = 1, systems: int = 1, std: str = "IEC") -> Result:
+    """Size one feeder. feeders = equal circuits sharing load_kw (0 = the fewest that work);
+    systems = identical UPS systems fed this way (multiplies the material list only)."""
     if load_kw <= 0 or voltage <= 0 or length_m <= 0:
         raise ValueError("Load, voltage and length must be > 0")
+    if feeders < 0 or systems < 1:
+        raise ValueError("Feeders must be ≥ 0 (0 = auto) and systems ≥ 1")
+    if feeders == 0:
+        last: ValueError | None = None
+        for k in range(1, MAX_FEEDERS + 1):
+            try:
+                return cable_sizing(load_kw, pf, voltage, phase, length_m, method, ambient_c, grouped,
+                                    max_vd_pct, parallel_runs, fault_ka, clear_time_s, continuous,
+                                    raceway, neutral_loaded, terminal_c, k, systems, std)
+            except ValueError as exc:
+                last = exc
+        raise last  # type: ignore[misc]
+    total_kw, load_kw = load_kw, load_kw / feeders
     if phase == "DC":
         pf = 1.0
     r = Result("Cable & Protective Device Sizing", std)
-    r.inp("Load", load_kw, "kW")
+    r.inp("Load", total_kw, "kW")
+    if feeders > 1:
+        r.inp("Separate feeders sharing the load", feeders)
+    if systems > 1:
+        r.inp("Identical systems (2N = 2)", systems)
     r.inp("Power factor", pf)
     r.inp("Voltage (L-L for 3-phase)", voltage, "V")
     r.inp("System", phase)
@@ -65,6 +87,10 @@ def cable_sizing(load_kw: float, pf: float, voltage: float, phase: str, length_m
         r.inp("Termination temperature rating", terminal_c)
 
     r.section("Design current")
+    if feeders > 1:
+        r.step("Load per feeder", "P_f = P / feeders", f"{fmt(total_kw)} / {feeders}", load_kw, "kW")
+        r.warn(f"Load split over {feeders} separate feeders, each with its own breaker and route: "
+               "the UPS / switchboard must have that many inputs. Busway is the usual alternative.")
     if phase == "3-phase":
         ib = r.step("Design current", "Ib = P×1000 / (√3 × V × PF)",
                     f"Ib = {fmt(load_kw)}×1000 / (1.732 × {fmt(voltage)} × {pf})",
@@ -271,7 +297,10 @@ def cable_sizing(load_kw: float, pf: float, voltage: float, phase: str, length_m
             x_label="Cable length, m", y_label="%", x_unit="m", y_unit="%", y_min=0,
             hlines=[(max_vd_pct, f"limit {max_vd_pct:g} %")],
             marker=(length_m, vd_pct, f"{fmt(vd_pct)} % at {fmt(length_m)} m"))
-    total_len = length_m * n * 1.05
+    qty = feeders * systems
+    total_len = length_m * n * 1.05 * qty
+    if qty > 1:
+        r.out("feeders", "Feeders in total", qty)
     r.out("ib", "Design current Ib", ib, "A")
     r.out("breaker", "Breaker / OCPD rating In", In, "A")
     r.out("conductor", "Phase conductor", f"{n} × {lab}")
@@ -280,11 +309,11 @@ def cable_sizing(load_kw: float, pf: float, voltage: float, phase: str, length_m
     r.out("cable_desc", "Cable", cable_desc)
     r.add_bom("Feeder cable (circuit calculated in Cable tab)", round(total_len, 0), "m",
               cable_desc + " (+5% allowance)", "Cabling")
-    lugs = n * (5 if phase == "3-phase" else 3) * 2
+    lugs = n * (5 if phase == "3-phase" else 3) * 2 * qty
     r.add_bom("Compression lugs", lugs, "pcs", f"for {lab}, both ends", "Cabling")
-    r.add_bom("Cable glands", n * 2, "pcs", f"to suit {lab} cable", "Cabling")
-    r.add_bom("Feeder circuit breaker", 1, "pcs", f"{In} A, Icu ≥ {fmt(fault_ka)} kA", "Cabling")
-    r.general_note("Cabling BOM lines cover only the single circuit calculated here — repeat the "
+    r.add_bom("Cable glands", n * 2 * qty, "pcs", f"to suit {lab} cable", "Cabling")
+    r.add_bom("Feeder circuit breaker", qty, "pcs", f"{In} A, Icu ≥ {fmt(fault_ka)} kA", "Cabling")
+    r.general_note("Cabling BOM lines cover only the feeder circuit(s) calculated here — repeat the "
                    "Cable tab for each feeder.")
     r.ok(f"Ib {fmt(ib)} A ≤ In {In} A ≤ Iz {fmt(iz)} A")
     if vd_pct <= max_vd_pct:

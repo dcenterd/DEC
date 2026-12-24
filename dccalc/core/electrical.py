@@ -4,6 +4,7 @@ transformer / fault level."""
 from __future__ import annotations
 
 import math
+import re
 
 from .report import Result, fmt
 from .tables import (GENSET_KVA, IEC_BREAKER_KA, IEC_TRANSFORMERS_KVA, UL_BREAKER_KA, NEC_TRANSFORMERS_KVA, SQRT3,
@@ -177,7 +178,7 @@ def _containment_notes(r: Result, containment: str, kw_per_rack: float) -> None:
 
 def _rack_layout(r: Result, racks: int, w_mm: float, d_mm: float, per_row: int, cold_mm: float,
                  hot_mm: float, end_mm: float, perim_mm: float, support_pct: float,
-                 weight_kg: float, containment: str = CONTAINMENT[0]) -> float:
+                 weight_kg: float, containment: str = CONTAINMENT[0], rows: int | None = None) -> float:
     """Hot/cold-aisle hall layout: rows face each other across cold aisles, backs share hot
     aisles. Returns the white-space area in m²."""
     w, d, wc, wh, we, wp = (x / 1000 for x in (w_mm, d_mm, cold_mm, hot_mm, end_mm, perim_mm))
@@ -188,9 +189,15 @@ def _rack_layout(r: Result, racks: int, w_mm: float, d_mm: float, per_row: int, 
            w * (d + (wc + wh) / 2), "m²")
 
     r.section("Row layout (hot aisle / cold aisle)")
-    per_row = min(per_row, racks)
-    n_rows = r.step("Rows", "N = ⌈racks / racks per row⌉", f"⌈{racks} / {per_row}⌉",
-                    math.ceil(racks / per_row), "rows")
+    if rows:  # the user gives the rows: spread the racks evenly over them
+        n_rows = r.step("Rows", "entered", "", rows, "rows")
+        per_row = r.step("Racks in the longest row", "n = ⌈racks / rows⌉", f"⌈{racks} / {rows}⌉", math.ceil(racks / rows), "racks")
+        counts = [racks // rows + (i < racks % rows) for i in range(rows)]
+    else:
+        per_row = min(per_row, racks)
+        n_rows = r.step("Rows", "N = ⌈racks / racks per row⌉", f"⌈{racks} / {per_row}⌉",
+                        math.ceil(racks / per_row), "rows")
+        counts = [min(per_row, racks - i * per_row) for i in range(n_rows)]
     n_cold = r.step("Cold aisles (fronts face each other; a lone row still needs one)",
                     "n_cold = ⌈N / 2⌉", f"⌈{n_rows} / 2⌉", math.ceil(n_rows / 2), "")
     n_hot = r.step("Hot aisles (backs face each other)", "n_hot = ⌊(N − 1) / 2⌋",
@@ -212,7 +219,7 @@ def _rack_layout(r: Result, racks: int, w_mm: float, d_mm: float, per_row: int, 
            racks * foot / area * 100, "%")
     empty = n_rows * per_row - racks
     if empty:
-        r.note(f"{empty} rack position(s) in the last row are free for growth.")
+        r.note(f"{empty} rack position(s) at the end of the {"shorter rows" if rows else "last row"} are free for growth.")
 
     r.section("Floor loading")
     kpa_foot = r.step("Under the rack (static)", "q = m × g / A_rack", f"{fmt(weight_kg)} × 9.81 / {fmt(foot)} / 1000",
@@ -241,7 +248,7 @@ def _rack_layout(r: Result, racks: int, w_mm: float, d_mm: float, per_row: int, 
 
     # rows whose backs face a wall have no shared hot aisle: row 1 always, the last row when N is even
     edge_rows = [0] + ([n_rows - 1] if n_rows % 2 == 0 and n_rows > 1 else [])
-    edge_racks = sum(min(per_row, racks - i * per_row) for i in edge_rows)
+    edge_racks = sum(counts[i] for i in edge_rows)
     r.section(f"Containment: {containment}")
     if containment == CONTAINMENT[0]:
         r.step("Contained cold aisles (a lone/last row against the wall gets a one-sided enclosure)",
@@ -262,7 +269,7 @@ def _rack_layout(r: Result, racks: int, w_mm: float, d_mm: float, per_row: int, 
         r.step("Chimney ducts (one per rack)", "n = racks", f"{racks}", racks, "pcs")
 
     r.chart("layout", "Hall layout (plan)", hall_l=hall_l, hall_w=hall_w, rows=n_rows,
-            per_row=per_row, racks=racks, w=w, d=d, wc=wc, wh=wh, we=we, wp=wp,
+            per_row=per_row, racks=racks, counts=counts, w=w, d=d, wc=wc, wh=wh, we=we, wp=wp,
             containment=containment)
     parts = [("Racks", racks * foot, "s1"),
              ("Cold aisles", n_cold * wc * row_len, "s3"),
@@ -274,6 +281,8 @@ def _rack_layout(r: Result, racks: int, w_mm: float, d_mm: float, per_row: int, 
     r.chart("bars", "White-space area by use", unit="m²", items=[p for p in parts if p[1] > 0.005])
     r.out("hall_size", "Hall size (L × W)", f"{fmt(hall_l)} × {fmt(hall_w)} m")
     r.out("rows", "Rack rows", n_rows)
+    r.links["hall_l_m"], r.links["hall_w_m"] = hall_l, hall_w
+    r.links["cold_aisle_m2"] = n_cold * wc * row_len
     r.out("floor_kpa", "Average floor load", kpa_avg, "kPa")
     if containment == CONTAINMENT[0]:
         r.add_bom("Cold-aisle containment (roof panels + doors both ends)", n_cold, "aisles",
@@ -291,6 +300,30 @@ def _rack_layout(r: Result, racks: int, w_mm: float, d_mm: float, per_row: int, 
     return area
 
 
+def parse_rack_types(text: str) -> list[tuple[int, float]]:
+    """"48 x 7; 12 x 6" → [(48, 7.0), (12, 6.0)]: number of racks and kW per rack of each type. Empty text → []."""
+    out = []
+    for i, part in enumerate((p for p in re.split(r"[;\n]", text or "") if p.strip()), 1):
+        m = re.fullmatch(r"\s*(\d+)\s*[x×*]\s*(\d+\.?\d*|\.\d+)\s*(?:kW)?\s*", part, re.IGNORECASE)
+        if not m or int(m[1]) <= 0 or float(m[2]) <= 0:
+            raise ValueError(f"Rack type {i}: enter a whole number of racks and the kW per rack, for example 48 and 7.5.")
+        out.append((int(m[1]), float(m[2])))
+    return out
+
+
+def rack_totals(types: list[tuple[int, float]]) -> tuple[int, float]:
+    """(number of racks, connected kW)."""
+    return sum(n for n, _ in types), sum(n * kw for n, kw in types)
+
+
+def rack_text(types: list[tuple[int, float]]) -> str:
+    """"48 × 7 kW + 12 × 6 kW", shortened when there are many types."""
+    if len(types) <= 3:
+        return " + ".join(f"{n} × {fmt(kw)} kW" for n, kw in types)
+    loads = [kw for _, kw in types]
+    return f"{rack_totals(types)[0]} racks of {fmt(min(loads))}-{fmt(max(loads))} kW"
+
+
 def it_load(racks: int, kw_per_rack: float, diversity: float, growth_pct: float,
             pue: float, area_per_rack: float, tariff: float, co2_factor: float,
             pdu_phase: str, pdu_voltage: float, pf: float, avg_util_pct: float = 60.0,
@@ -299,10 +332,21 @@ def it_load(racks: int, kw_per_rack: float, diversity: float, growth_pct: float,
             cold_aisle_mm: float = 1200.0, hot_aisle_mm: float = 1000.0,
             end_aisle_mm: float = 1200.0, perimeter_mm: float = 1000.0,
             support_pct: float = 20.0, rack_weight_kg: float = 1000.0,
-            containment: str = CONTAINMENT[0], std: str = "IEC") -> Result:
+            containment: str = CONTAINMENT[0], whitespace_pct: float = 50.0, rack_types: str = "", rows: float | None = None,
+            std: str = "IEC") -> Result:
+    mixed = parse_rack_types(rack_types)
+    if mixed:
+        racks, total_kw = rack_totals(mixed)
+        kw_per_rack = total_kw / racks
+    types = mixed or [(racks, kw_per_rack)]
+    max_kw = max(kw for _, kw in types)
     if racks <= 0 or kw_per_rack <= 0:
         raise ValueError("Racks and kW/rack must be > 0")
     layout = area_method == AREA_METHODS[0]
+    if rows is not None and layout:
+        if rows != int(rows) or not 1 <= rows <= racks:
+            raise ValueError(f"Number of rack rows: enter a whole number from 1 to {racks} (the number of racks), or leave it blank.")
+        rows = int(rows)
     if layout and (min(rack_w_mm, rack_d_mm, racks_per_row) <= 0
                    or min(cold_aisle_mm, hot_aisle_mm, end_aisle_mm, perimeter_mm, support_pct) < 0):
         raise ValueError("Rack size and racks per row must be > 0; aisles, clearances and "
@@ -313,8 +357,12 @@ def it_load(racks: int, kw_per_rack: float, diversity: float, growth_pct: float,
         raise ValueError("PUE cannot be below 1.0")
     if containment not in CONTAINMENT:
         raise ValueError(f"Containment must be one of: {', '.join(CONTAINMENT)}")
+    if not 0 < whitespace_pct <= 100:
+        raise ValueError("White-space share of the building must be between 0 and 100 %")
     r = Result("IT Load, Rack Power, PUE & Energy", std)
     r.inp("Number of racks", racks)
+    for i, (n, kw) in enumerate(mixed, 1):
+        r.inp(f"Rack type {i}", f"{n} × {fmt(kw)} kW")
     r.inp("Average design load per rack", kw_per_rack, "kW")
     r.inp("Diversity / simultaneity factor", diversity)
     r.inp("Growth / future margin", growth_pct, "%")
@@ -323,7 +371,7 @@ def it_load(racks: int, kw_per_rack: float, diversity: float, growth_pct: float,
     r.inp("Aisle containment", containment)
     if layout:
         r.inp("Rack width × depth", f"{fmt(rack_w_mm)} × {fmt(rack_d_mm)}", "mm")
-        r.inp("Racks per row (max.)", racks_per_row)
+        r.inp(*(("Rack rows", rows) if rows else ("Racks per row (max.)", racks_per_row)))
         r.inp("Cold aisle / hot aisle width", f"{fmt(cold_aisle_mm)} / {fmt(hot_aisle_mm)}", "mm")
         r.inp("End-of-row aisle / wall clearance", f"{fmt(end_aisle_mm)} / {fmt(perimeter_mm)}", "mm")
         r.inp("Support space in the hall (CRAH, PDU/RPP)", support_pct, "%")
@@ -336,28 +384,28 @@ def it_load(racks: int, kw_per_rack: float, diversity: float, growth_pct: float,
     r.inp("Rack PDU maximum loading", pdu_util_pct, "% of rating")
 
     r.section("IT load")
-    connected = r.step("Connected IT load", "P_conn = racks × kW/rack",
-                       f"P_conn = {racks} × {fmt(kw_per_rack)}", racks * kw_per_rack, "kW")
+    connected = r.step("Connected IT load", "P_conn = Σ(racks × kW/rack)" if mixed else "P_conn = racks × kW/rack",
+                       "P_conn = " + " + ".join(f"{n} × {fmt(kw)}" for n, kw in types), rack_totals(types)[1], "kW")
     running = r.step("Diversified IT load", "P_div = P_conn × DF",
                      f"P_div = {fmt(connected)} × {diversity}", connected * diversity, "kW")
     design = r.step("Design IT load (incl. growth)", "P_IT = P_div × (1 + g/100)",
                     f"P_IT = {fmt(running)} × (1 + {growth_pct}/100)",
                     running * (1 + growth_pct / 100), "kW")
 
-    r.section("Facility load & efficiency")
-    fac = r.step("Facility load at design IT load (design-point, using target PUE)",
-                 "P_fac = P_IT × PUE", f"P_fac = {fmt(design)} × {pue}", design * pue, "kW")
+    r.section("Total load & efficiency")
+    fac = r.step("Total load: IT, cooling, losses, lighting (estimate from the target PUE)",
+                 "P_total = P_IT × PUE", f"P_total = {fmt(design)} × {pue}", design * pue, "kW")
     r.note("PUE is defined on annual energy (ISO/IEC 30134-2); at design-point it is an estimate. "
-           "Peak facility demand (hot day, full load) can be higher — size utility supply from "
+           "Peak total load (hot day, full load) can be higher — size utility supply from "
            "the Generator / Capacity tabs.")
-    r.step("Non-IT overhead (cooling, losses, lighting)", "P_oh = P_fac − P_IT",
+    r.step("Non-IT overhead (cooling, losses, lighting)", "P_oh = P_total − P_IT",
            f"P_oh = {fmt(fac)} − {fmt(design)}", fac - design, "kW")
     r.step("DCiE", "DCiE = 1 / PUE × 100", f"DCiE = 1 / {pue} × 100", 100 / pue, "%")
 
     if layout:
         area = _rack_layout(r, racks, rack_w_mm, rack_d_mm, racks_per_row, cold_aisle_mm,
                             hot_aisle_mm, end_aisle_mm, perimeter_mm, support_pct, rack_weight_kg,
-                            containment)
+                            containment, rows)
         r.section("Power density")
     else:
         r.section("Space & density")
@@ -369,33 +417,36 @@ def it_load(racks: int, kw_per_rack: float, diversity: float, growth_pct: float,
            f"D = {fmt(design * 1000 / area)} / 10.764", design * 1000 / area / 10.764, "W/ft²")
 
     r.section("Rack PDU sizing (2N A+B feed, each PDU carries the full rack)")
-    rack_kva = r.step("Rack apparent power", "S_rack = kW/rack / PF",
-                      f"S_rack = {fmt(kw_per_rack)} / {pf}", kw_per_rack / pf, "kVA")
-    ipdu, f, s = _current(rack_kva, pdu_voltage, pdu_phase)
-    r.step("Rack PDU current per feed", f, s, ipdu, "A")
     util = (80.0 if std == "NEC" else pdu_util_pct) / 100
-    need = r.step("Required PDU rating" + (" (NEC 80 % continuous rule)" if std == "NEC"
-                                           else " (maximum loading)"),
-                  "I_PDU ≥ I / loading", f"I_PDU ≥ {fmt(ipdu)} / {util}", ipdu / util, "A")
     if std == "NEC":
         ratings = [20, 30, 50, 60] if pdu_phase == "3-phase" else [20, 30]
     else:  # IEC 60309 inlets common on rack PDUs
         ratings = [16, 32, 63] if pdu_phase == "3-phase" else [16, 32]
-    pdus_per_feed = 1
-    pdu_rating = next_size(need, ratings)
-    if pdu_rating is None:
-        pdu_rating = ratings[-1]
-        pdus_per_feed = math.ceil(need / pdu_rating)
-        r.warn(f"Rack load exceeds the largest common {pdu_phase} PDU ({pdu_rating} A) — "
-               f"{pdus_per_feed} PDUs per feed, or use a higher voltage / busway.")
-    r.step("Selected rack PDU rating", "next standard size ≥ requirement",
-           f"{fmt(need)} A → {pdus_per_feed} × {pdu_rating} A per feed", pdu_rating, "A")
+    pdus = []  # per rack type: (racks, kW per rack, PDUs per feed, rating)
+    for n, kw in types:
+        tag = f", {fmt(kw)} kW rack" if mixed else ""
+        rack_kva = r.step("Rack apparent power" + tag, "S_rack = kW/rack / PF", f"S_rack = {fmt(kw)} / {pf}", kw / pf, "kVA")
+        ipdu, f, s = _current(rack_kva, pdu_voltage, pdu_phase)
+        r.step("Rack PDU current per feed" + tag, f, s, ipdu, "A")
+        need = r.step("Required PDU rating" + (" (NEC 80 % continuous rule)" if std == "NEC"
+                                               else " (maximum loading)") + tag,
+                      "I_PDU ≥ I / loading", f"I_PDU ≥ {fmt(ipdu)} / {util}", ipdu / util, "A")
+        pdus_per_feed = 1
+        pdu_rating = next_size(need, ratings)
+        if pdu_rating is None:
+            pdu_rating = ratings[-1]
+            pdus_per_feed = math.ceil(need / pdu_rating)
+            r.warn(f"Rack load{f' of {fmt(kw)} kW' if mixed else ''} exceeds the largest common {pdu_phase} PDU ({pdu_rating} A) — "
+                   f"{pdus_per_feed} PDUs per feed, or use a higher voltage / busway.")
+        r.step("Selected rack PDU rating" + tag, "next standard size ≥ requirement",
+               f"{fmt(need)} A → {pdus_per_feed} × {pdu_rating} A per feed", pdu_rating, "A")
+        pdus.append((n, kw, pdus_per_feed, pdu_rating))
 
     r.section("Annual energy, cost & carbon")
     e_it = r.step("Annual IT energy (average load)", "E_IT = P_IT × u × 8760",
                   f"E_IT = {fmt(design)} × {avg_util_pct}/100 × 8760",
                   design * avg_util_pct / 100 * 8760, "kWh/yr")
-    kwh = r.step("Annual facility energy", "E = E_IT × PUE", f"E = {fmt(e_it)} × {pue}",
+    kwh = r.step("Annual total energy", "E = E_IT × PUE", f"E = {fmt(e_it)} × {pue}",
                  e_it * pue, "kWh/yr")
     cost = r.step("Annual energy cost", "C = E × tariff", f"C = {fmt(kwh)} × {tariff}",
                   kwh * tariff, "currency/yr")
@@ -403,37 +454,51 @@ def it_load(racks: int, kw_per_rack: float, diversity: float, growth_pct: float,
                  kwh * co2_factor / 1000, "t/yr")
 
     r.out("it_kw", "Design IT load", design, "kW")
-    r.out("facility_kw", "Total facility load", fac, "kW")
+    r.out("facility_kw", "Total load (IT × PUE)", fac, "kW")
     r.out("area_m2", "White-space area", area, "m²")
     r.out("area_per_rack_m2", "Area per rack (incl. aisles)", area / racks, "m²")
+    # White-space plan size for the Fire and Earthing tabs: the hall length with the width that
+    # gives the full white-space area (incl. support space); 3:2 when there is no rack layout.
+    ws_l = r.links.get("hall_l_m") or math.sqrt(1.5 * area)
+    r.links["ws_len_m"], r.links["ws_wid_m"] = ws_l, area / ws_l
+    r.links.setdefault("cold_aisle_m2", 0.0)  # unknown without a rack layout
     r.out("racks", "Racks", racks)
+    gross = r.step("Gross building area (white space + plant, offices, corridors)", "A_gross = A / share",
+                   f"{fmt(area)} / {fmt(whitespace_pct)} %", area / (whitespace_pct / 100), "m²")
+    r.out("building_m2", "Gross building area (estimate)", gross, "m²")
+    r.links |= {"avg_util_pct": avg_util_pct, "tariff": tariff, "co2_factor": co2_factor, "pue": pue}
     r.out("annual_kwh", "Annual energy", kwh, "kWh")
     r.out("annual_cost", "Annual energy cost", cost, "currency")
     r.out("co2_t", "Annual CO₂", co2, "t")
-    r.add_bom("IT racks (42–48U)", racks, "pcs", f"{fmt(kw_per_rack)} kW design each", "IT")
-    r.add_bom("Rack PDUs (A+B feed)", racks * 2 * pdus_per_feed, "pcs",
-              f"{pdu_rating} A {pdu_phase} {fmt(pdu_voltage)} V, metered/switched", "IT")
+    for n, kw, per_feed, rating in pdus:
+        tag = f", {fmt(kw)} kW racks" if mixed else ""
+        r.add_bom("IT racks (42–48U)" + tag, n, "pcs", f"{fmt(kw)} kW design each", "IT")
+        r.add_bom("Rack PDUs (A+B feed)" + tag, n * 2 * per_feed, "pcs",
+                  f"{rating} A {pdu_phase} {fmt(pdu_voltage)} V, metered/switched", "IT")
     if not layout and containment == CONTAINMENT[2]:
         r.add_bom("Rack chimney ducts (vertical exhaust)", racks, "pcs", "to ceiling return plenum", "IT")
     elif not layout and containment != CONTAINMENT[3]:
         r.add_bom(f"{containment.split(' (')[0]} containment", area, "m²",
                   "white-space area served (use 'From rack layout' for aisle counts)", "IT")
-    _containment_notes(r, containment, kw_per_rack)
+    _containment_notes(r, containment, max_kw)
     rpp = math.ceil(racks / 20)
+    largest = sorted((kw for n, kw in types for _ in range(min(n, 20))), reverse=True)[:20]  # a panel of the highest loads
     r.add_bom("Remote power panels / floor PDUs (A+B)", 2 * rpp, "pcs",
-              f"≈ 20 racks each, {fmt(min(racks, 20) * kw_per_rack / 0.9 / pf, 0)} kVA at 90 % loading "
+              f"≈ 20 racks each, {fmt(sum(largest) / 0.9 / pf, 0)} kVA at 90 % loading "
               "(or overhead busway with tap-off units)", "IT")
     r.add_bom("Static transfer switches (single-corded loads)", rpp, "pcs",
               "optional — only where single-corded equipment exists", "IT")
 
-    r.chart("bars", "IT and facility load", unit="kW",
+    r.chart("bars", "IT load and total load", unit="kW",
             items=[("Connected IT", connected, "s1"), ("Diversified IT", running, "s1"),
-                   ("Design IT (+growth)", design, "s1"), ("Facility (× PUE)", fac, "s2")])
+                   ("Design IT (+growth)", design, "s1"), ("Total load (× PUE)", fac, "s2")])
     r.chart("bars", "Annual energy", unit="MWh/yr",
             items=[("IT", e_it / 1000, "s1"), ("Cooling, losses, lighting", (kwh - e_it) / 1000, "s2"),
-                   ("Facility total", kwh / 1000, "s3")])
-    if kw_per_rack > 20:
-        r.warn(f"{kw_per_rack} kW/rack is high density — consider rear-door / in-row "
+                   ("Total", kwh / 1000, "s3")])
+    if mixed:
+        r.chart("bars", "Load by rack type", unit="kW", items=[(f"{n} × {fmt(kw)} kW", n * kw, "s1") for n, kw in mixed])
+    if max_kw > 20:
+        r.warn(f"{fmt(max_kw)} kW/rack is high density — consider rear-door / in-row "
                "or direct-to-chip liquid cooling.")
     if pue > 1.8:
         r.warn("PUE > 1.8 is poor for a new build; 1.2–1.5 is typical for new builds "
@@ -449,16 +514,36 @@ def it_load(racks: int, kw_per_rack: float, diversity: float, growth_pct: float,
 REDUNDANCY = ["N", "N+1", "N+2", "2N", "2(N+1)"]
 
 
+SCOPE_IT, SCOPE_LIGHT, SCOPE_FANS, SCOPE_ALL = "IT load only", "IT load + lighting", "IT + cooling fans & pumps", "All loads (IT, cooling, lighting, other)"
+UPS_SCOPES = [SCOPE_IT, SCOPE_LIGHT, SCOPE_FANS, SCOPE_ALL]  # loads on the UPS, and so on its battery
+
+
 def ups_sizing(load_kw: float, load_pf: float, ups_pf: float, max_loading_pct: float,
                redundancy: str, module_kva: float, efficiency_pct: float,
                input_voltage: float, input_pf: float, recharge_pct: float,
                output_voltage: float | None = None, input_tol_pct: float = 10.0,
-               battery_basis: str = "UPS rating (N modules)", std: str = "IEC") -> Result:
+               battery_basis: str = "UPS rating (N modules)", mech_ups_pct: float = 5.3,
+               scope: str = SCOPE_IT, cooling_kw: float = 0.0, other_kw: float = 0.0, liquid_kw: float = 0.0,
+               lighting_kw: float = 0.0,
+               std: str = "IEC") -> Result:
     output_voltage = output_voltage or input_voltage
     if load_kw <= 0 or module_kva <= 0:
         raise ValueError("Load and module size must be > 0")
+    if min(mech_ups_pct, cooling_kw, other_kw, liquid_kw, lighting_kw) < 0:
+        raise ValueError("Cooling and other loads on the UPS cannot be negative")
+    if scope not in UPS_SCOPES:
+        raise ValueError(f"Unknown choice of loads on the UPS '{scope}'")
     r = Result("UPS Sizing", std)
     r.inp("Critical (IT) load", load_kw, "kW")
+    r.inp("Loads on UPS and battery", scope)
+    if scope == SCOPE_FANS:
+        r.inp("Cooling fans and pumps on UPS", mech_ups_pct, "% of IT")
+    elif scope == SCOPE_LIGHT:
+        r.inp("Lighting", lighting_kw, "kW")
+    elif scope == SCOPE_ALL:
+        r.inp("Complete cooling plant", cooling_kw, "kW")
+        r.inp("Liquid cooling (pumps, heat rejection)", liquid_kw, "kW")
+        r.inp("Lighting and other loads", other_kw, "kW")
     r.inp("Load power factor", load_pf)
     r.inp("UPS rated output PF (kW/kVA)", ups_pf)
     r.inp("Max design loading", max_loading_pct, "%")
@@ -474,6 +559,23 @@ def ups_sizing(load_kw: float, load_pf: float, ups_pf: float, max_loading_pct: f
     eta = efficiency_pct / 100
     lf = max_loading_pct / 100
     r.section("Required capacity")
+    mech_kw = load_kw * mech_ups_pct / 100 if scope == SCOPE_FANS else cooling_kw if scope == SCOPE_ALL else 0.0
+    rest_kw = other_kw + liquid_kw if scope == SCOPE_ALL else lighting_kw if scope == SCOPE_LIGHT else 0.0
+    if scope == SCOPE_ALL:
+        load_kw = r.step("UPS load, all loads", "P = P_IT + P_cooling + P_liquid + P_other",
+                         f"P = {fmt(load_kw)} + {fmt(cooling_kw)} + {fmt(liquid_kw)} + {fmt(other_kw)}",
+                         load_kw + mech_kw + rest_kw, "kW")
+        if not cooling_kw:
+            r.warn("The load of the cooling plant is not known yet: press Run full design, or enter it.")
+        r.warn("The compressors run on the battery: the UPS and battery get much larger, and the UPS must accept their starting "
+               "current. The usual choice is the IT load plus cooling fans and pumps, with a chilled-water buffer.")
+    elif scope == SCOPE_LIGHT:
+        load_kw = r.step("UPS load, IT and lighting", "P = P_IT + P_lighting", f"P = {fmt(load_kw)} + {fmt(lighting_kw)}",
+                         load_kw + lighting_kw, "kW")
+        r.note("The cooling is not on the UPS: it stops at a mains failure until the generators run.")
+    elif mech_kw:
+        load_kw = r.step("UPS load incl. cooling fans and pumps", "P = P_IT × (1 + mech%)",
+                         f"P = {fmt(load_kw)} × (1 + {mech_ups_pct}/100)", load_kw + mech_kw, "kW")
     load_kva = r.step("Load apparent power", "S_load = P / PF_load",
                       f"S_load = {fmt(load_kw)} / {load_pf}", load_kw / load_pf, "kVA")
     req_by_kw = r.step("UPS kVA required by kW limit", "S_kW = P / (PF_ups × loading)",
@@ -549,8 +651,9 @@ def ups_sizing(load_kw: float, load_pf: float, ups_pf: float, max_loading_pct: f
     i_byp = r.step("Static bypass input current (rated output via bypass)",
                    "I_byp = S_sys × 1000 / (√3 × V_out)",
                    f"I_byp = {fmt(installed)}×1000 / (1.732 × {fmt(output_voltage)})", i_out, "A")
-    batt_kw = (n * module_kva * ups_pf if battery_basis.startswith("UPS") else share)
-    r.step("Battery-backed load per system", "P_batt = N × S_module × PF_ups (rating) or design load",
+    # 2N: either system must carry the whole load for the full runtime if the other one is lost.
+    batt_kw = n * module_kva * ups_pf if battery_basis.startswith("UPS") else load_kw
+    r.step("Battery-backed load per system", "P_batt = N × S_module × PF_ups (rating) or the full design load",
            f"{battery_basis}", batt_kw, "kW")
 
     r.out("ups_required_kva", "Required UPS capacity (N)", req, "kVA")
@@ -565,6 +668,11 @@ def ups_sizing(load_kw: float, load_pf: float, ups_pf: float, max_loading_pct: f
     r.out("ups_feeder_kw", "UPS feeder load for cable sizing (per system)", feeder_kw, "kW")
     r.out("ups_bypass_a", "Bypass input current (per system)", i_byp, "A")
     r.out("battery_load_kw", "Battery-backed load per system", batt_kw, "kW")
+    r.out("ups_systems", "Independent UPS systems", systems)
+    r.links |= {"ups_mech_kw": mech_kw, "ups_other_kw": rest_kw, "ups_extra_kw": mech_kw + rest_kw}
+    r.links |= {"n": n, "per_system": total // systems, "module_kva": module_kva, "eff_pct": efficiency_pct}
+    # a lost 2N side takes its battery charger with it; the IT load moves to the other side
+    r.links["ups_side_lost_kva"] = recharge / input_pf if systems == 2 else 0.0
     r.add_bom("UPS modules / units", total, "pcs",
               f"{fmt(module_kva)} kVA, PF {ups_pf}, η {efficiency_pct}%, {redundancy}", "UPS")
     r.add_bom("UPS systems (frames)", systems, "sets", f"{fmt(installed)} kVA each", "UPS")
@@ -637,7 +745,8 @@ def is_runtime_mode(mode: str) -> bool:
 def battery_check(load_kw: float, autonomy_min: float, inverter_eff_pct: float, chemistry: str,
                   aging: float, temp_factor: float, rate_availability_pct: float | None,
                   block_ah: float, block_v: float, blocks_per_string: int, strings: int,
-                  eodv_cell: float | None = None, std: str = "IEC") -> Result:
+                  eodv_cell: float | None = None, std: str = "IEC",
+                  systems: int = 1) -> Result:
     """Installed battery (blocks × V × Ah × strings) → back-up time at a load. If a required
     autonomy is given, also the maximum load it can carry for that time."""
     if min(block_ah, block_v, blocks_per_string, strings) <= 0:
@@ -719,9 +828,10 @@ def battery_check(load_kw: float, autonomy_min: float, inverter_eff_pct: float, 
     r.out("battery_w_per_block", "Power per battery", w_blk, "W/block")
     r.out("battery_i_max", "Max DC current per string", i_max, "A")
 
-    r.add_bom(f"Battery {fmt(block_v)} V {fmt(block_ah)} Ah", blocks_per_string * strings, "pcs",
-              f"{chemistry}, {strings} string(s) × {blocks_per_string}", "Battery")
-    r.add_bom("DC string breaker / fused isolator", strings, "pcs",
+    r.add_bom(f"Battery {fmt(block_v)} V {fmt(block_ah)} Ah", blocks_per_string * strings * systems, "pcs",
+              f"{chemistry}, " + (f"{systems} systems × " if systems > 1 else "")
+              + f"{strings} string(s) × {blocks_per_string}", "Battery")
+    r.add_bom("DC string breaker / fused isolator", strings * systems, "pcs",
               f"≥ {fmt(i_max * 1.25, 0)} A DC, {fmt(v_bus * 1.2, 0)} V DC", "Battery")
 
     _battery_curve(r, load_kw, autonomy_min, eta, e_new, e_eol)
@@ -745,17 +855,30 @@ def battery_check(load_kw: float, autonomy_min: float, inverter_eff_pct: float, 
     return r
 
 
+# Share of the C10 capacity a VRLA battery gives to 1.75 V/cell at 25 °C, by discharge time
+# (minutes, %).  5-15 min: low end of published constant-power tables for ~100 Ah 12 V blocks
+# (CSB HRL / GPL, EnerSys 12HX, Yuasa SWL; W/cell × h / (1.75 V × C10)); longer times are typical.
+VRLA_AVAIL = [(5, 28.0), (10, 42.0), (15, 52.0), (30, 65.0), (60, 75.0), (180, 85.0), (600, 100.0)]
+
+
+def vrla_availability(minutes: float) -> float:
+    return round(interp(minutes, VRLA_AVAIL), 1)
+
+
 def battery_sizing(load_kw: float, autonomy_min: float, inverter_eff_pct: float,
                    chemistry: str, dc_bus_v: float, aging: float, temp_factor: float,
                    design_margin: float, rate_availability_pct: float | None,
                    block_ah: float, mode: str = BATTERY_MODES[0], block_v: float = 12.0,
                    blocks_per_string: int = 40, strings: int = 1, eodv_cell: float | None = None,
                    dc_min_v: float | None = None, dc_max_v: float | None = None,
-                   boost_charge: bool = True, std: str = "IEC") -> Result:
+                   boost_charge: bool = True, systems: int = 1,
+                   max_c_rate: float | None = None, std: str = "IEC") -> Result:
+    if systems < 1:
+        raise ValueError("Number of UPS systems must be at least 1")
     if is_runtime_mode(mode):
         return battery_check(load_kw, autonomy_min, inverter_eff_pct, chemistry, aging,
                              temp_factor, rate_availability_pct, block_ah, block_v,
-                             blocks_per_string, strings, eodv_cell, std)
+                             blocks_per_string, strings, eodv_cell, std, systems)
     if load_kw <= 0 or not autonomy_min or autonomy_min <= 0 or dc_bus_v <= 0:
         raise ValueError("Load, required autonomy and DC bus voltage must be > 0")
     if block_v <= 0:
@@ -764,7 +887,10 @@ def battery_sizing(load_kw: float, autonomy_min: float, inverter_eff_pct: float,
     cells_per_block = max(1, round(block_v / v_cell))  # cells in one battery (12 V VRLA = 6)
     eodv = eodv_cell or eodv
     v_float = FLOAT_V[chemistry]
-    avail = rate_availability_pct if rate_availability_pct else avail_default
+    if rate_availability_pct:
+        avail = rate_availability_pct
+    else:
+        avail = vrla_availability(autonomy_min) if chemistry.startswith("VRLA") else avail_default
     r = Result("Battery Sizing (UPS)", std)
     r.inp("Load on UPS (per system)", load_kw, "kW")
     r.inp("Required autonomy (back-up time)", autonomy_min, "min")
@@ -776,6 +902,9 @@ def battery_sizing(load_kw: float, autonomy_min: float, inverter_eff_pct: float,
     r.inp("Design margin", design_margin)
     r.inp("Capacity available at this discharge rate", avail, "% of nominal")
     r.inp("End-of-discharge voltage", eodv, "V/cell")
+    r.inp("UPS systems, each with its own battery (2N = 2)", systems)
+    if max_c_rate:
+        r.inp("Maximum discharge rate of the battery", max_c_rate, "C")
     if dc_min_v or dc_max_v:
         r.inp("UPS DC voltage window", f"{fmt(dc_min_v or 0)} – {fmt(dc_max_v or 0)}", "V")
 
@@ -841,7 +970,14 @@ def battery_sizing(load_kw: float, autonomy_min: float, inverter_eff_pct: float,
     strings = r.step("Parallel strings", "strings = ⌈Ah_nom / Ah_block⌉",
                      f"strings = ⌈{fmt(ah_nom)} / {fmt(block_ah)}⌉",
                      max(1, math.ceil(ah_nom / block_ah)), "strings")
-    total_units = strings * blocks
+    if max_c_rate:
+        e_str = block_ah * cells * v_cell / 1000
+        strings = r.step("Parallel strings incl. discharge-rate limit",
+                         "strings = max(strings, ⌈P_b / (C_max × E_string)⌉)",
+                         f"max({strings}, ⌈{fmt(p_b)} / ({max_c_rate:g} × {fmt(e_str)})⌉)",
+                         max(strings, math.ceil(p_b / (max_c_rate * e_str))), "strings")
+    total_units = r.step("Total batteries, all UPS systems", "n = systems × strings × batteries per string",
+                         f"{systems} × {strings} × {blocks}", systems * strings * blocks, "pcs")
     wpc_s = r.step("Required power per cell in each string (compare with datasheet)",
                    "W/cell/string = W/cell / strings", f"{fmt(wpc)} / {strings}", wpc / strings, "W/cell")
     kwh_inst = r.step("Installed nominal energy", "E_inst = strings × Ah_block × V_bus / 1000",
@@ -853,21 +989,22 @@ def battery_sizing(load_kw: float, autonomy_min: float, inverter_eff_pct: float,
     r.out("battery_blocks_per_string", "Batteries per string", blocks, "pcs")
     r.out("battery_w_per_cell", "Required W/cell per string", wpc_s, "W/cell")
     r.out("battery_ah_nominal", "Nominal capacity required", ah_nom, "Ah")
-    r.out("battery_strings", "Parallel strings", strings)
-    r.out("battery_units", "Total batteries", total_units, "pcs")
-    r.out("battery_kwh_installed", "Installed nominal energy", kwh_inst, "kWh")
+    r.out("battery_strings", "Parallel strings per system", strings)
+    r.out("battery_units", "Total batteries (all systems)", total_units, "pcs")
+    r.out("battery_kwh_installed", "Installed nominal energy per system", kwh_inst, "kWh")
     r.out("battery_i_max", "Max DC discharge current", i_max, "A")
 
+    sys_txt = f"{systems} systems × " if systems > 1 else ""
     unit_desc = f"{fmt(block_v)} V {fmt(block_ah)} Ah battery / module"
     r.add_bom(f"Battery {unit_desc}", total_units, "pcs",
-              f"{chemistry}, {strings} string(s) × {blocks}", "Battery")
-    r.add_bom("Battery cabinets / racks", strings, "sets", "one per string (typical)", "Battery")
-    r.add_bom("DC string breaker / fused isolator", strings, "pcs",
+              f"{chemistry}, {sys_txt}{strings} string(s) × {blocks}", "Battery")
+    r.add_bom("Battery cabinets / racks", strings * systems, "sets", "one per string (typical)", "Battery")
+    r.add_bom("DC string breaker / fused isolator", strings * systems, "pcs",
               f"≥ {fmt(i_max / strings * 1.25, 0)} A DC, {fmt(dc_bus_v * 1.2, 0)} V DC", "Battery")
-    r.add_bom("Battery monitoring system", 1, "set", "cell/block voltage, temp, impedance", "Battery")
+    r.add_bom("Battery monitoring system", systems, "set", "cell/block voltage, temp, impedance", "Battery")
 
     if chemistry in GAS_MA_PER_AH:
-        r.section("Battery room ventilation (IEC 62485-2)")
+        r.section("Battery room ventilation (IEC 62485-2)" + (", per UPS system" if systems > 1 else ""))
         n_cells_total = cells * strings
         g_fl, g_bo = GAS_MA_PER_AH[chemistry]
         q_fl = r.step("Fresh-air flow on float charge", "Q = 0.05 × n × I_gas × C_rt × 10⁻³",
@@ -928,22 +1065,43 @@ def generator_sizing(ups_input_kva: float, ups_input_pf: float, rectifier_factor
                      units_redundant: int, unit_kva: float, voltage: float,
                      sfc_l_per_kwh: float, runtime_h: float,
                      rating_type: str = "DCP / DCC (data centre)", bulk_tanks: int = 2,
-                     day_tank_h: float = 8.0, std: str = "IEC") -> Result:
+                     day_tank_h: float = 8.0, redundancy: str = "N+x",
+                     side_lost_kva: float = 0.0, units_min: int = 0, liquid_kw: float = 0.0,
+                     ups_other_kw: float = 0.0, std: str = "IEC") -> Result:
     r = Result("Standby Generator Sizing", std)
+    if ups_other_kw < 0:
+        raise ValueError("Other loads already on the UPS cannot be negative")
+    r.links["other_in_kw"] = other_kw
+    if liquid_kw < 0:
+        raise ValueError("Liquid-cooling load cannot be negative")
     r.inp("UPS input kVA (from UPS tab)", ups_input_kva, "kVA")
     r.inp("UPS input PF", ups_input_pf)
     r.inp("UPS/rectifier oversizing factor (harmonics, walk-in)", rectifier_factor)
     r.inp("Mechanical / cooling electrical load", mech_kw, "kW")
     r.inp("Mechanical load PF", mech_pf)
+    if liquid_kw:
+        r.inp("Liquid cooling (pumps, heat rejection)", liquid_kw, "kW")
+        mech_kw += liquid_kw
     r.inp("Other loads (lighting, BMS, fire, security, aux.)", other_kw, "kW")
     r.inp("Other loads PF", other_pf)
+    if ups_other_kw:  # part of the UPS input already: do not count it twice
+        r.inp("Of the other and liquid-cooling loads, already in the UPS input", ups_other_kw, "kW")
+        off = min(ups_other_kw, other_kw)
+        other_kw -= off
+        mech_kw -= min(ups_other_kw - off, liquid_kw)
     r.inp("Largest motor (started last, on full load)", largest_motor_kw, "kW")
     r.inp("Motor starting method", motor_start)
     r.inp("Genset transient kVA capability (× rating)", transient_capability)
     r.inp("Design margin", margin_pct, "%")
     r.inp("Site altitude", altitude_m, "m")
     r.inp("Max ambient (at radiator intake)", ambient_c, "°C")
-    r.inp("Redundant gensets (N+x)", units_redundant)
+    spare_scheme = "2N" if redundancy == "2N" else f"N+{units_redundant}" if units_redundant else "N"
+    r.inp("Genset redundancy", spare_scheme)
+    two_n = redundancy == "2N"
+    if not 0 <= side_lost_kva < max(ups_input_kva, 1e-9):
+        raise ValueError("UPS input lost with one side must be ≥ 0 and below the UPS input kVA")
+    if two_n:
+        r.inp("UPS input that drops off with a lost side (its charger)", side_lost_kva, "kVA")
     r.inp("Genset voltage", voltage, "V")
     r.inp("Genset rating type (ISO 8528-1)", rating_type)
     r.inp("Specific fuel consumption at full load", sfc_l_per_kwh, "L/kWh")
@@ -971,12 +1129,25 @@ def generator_sizing(ups_input_kva: float, ups_input_pf: float, rectifier_factor
     pf_tot = r.step("Combined power factor", "PF = ΣP / S", f"PF = {fmt(tot_kw)} / {fmt(run_kva)}",
                     tot_kw / run_kva if run_kva else 1.0, "")
 
+    # Worst load the N sets must carry: all of it, or in 2N the whole site on one isolated side.
+    n_kw, n_kva, n_ups = tot_kw, run_kva, ups_input_kva
+    if two_n and side_lost_kva:
+        r.section("One side lost (2N, isolated sides)")
+        n_ups = ups_input_kva - side_lost_kva
+        n_kw = r.step("Real power on the surviving side", "P_side = ΣP − S_lost × PF",
+                      f"P_side = {fmt(tot_kw)} − {fmt(side_lost_kva)} × {ups_input_pf}",
+                      tot_kw - side_lost_kva * ups_input_pf, "kW")
+        side_kvar = tot_kvar - side_lost_kva * math.sqrt(max(1 - ups_input_pf ** 2, 0))
+        n_kva = r.step("Apparent power on the surviving side", "S_side = √(P_side² + Q_side²)",
+                       f"S_side = √({fmt(n_kw)}² + {fmt(side_kvar)}²)", math.hypot(n_kw, side_kvar), "kVA")
+        r.note("Valid only if no tie or transfer switch lets the surviving side feed the lost side's charger.")
+
     r.section("Sizing criteria")
-    ups_extra = ups_input_kva * (rectifier_factor - 1)
-    crit_ups = r.step("Running load with UPS rectifier oversizing",
+    ups_extra = n_ups * (rectifier_factor - 1)
+    crit_ups = r.step("Load on the N sets with UPS rectifier oversizing",
                       "S1 = S + S_UPS × (k_rect − 1)",
-                      f"S1 = {fmt(run_kva)} + {fmt(ups_input_kva)} × ({rectifier_factor} − 1)",
-                      run_kva + ups_extra, "kVA")
+                      f"S1 = {fmt(n_kva)} + {fmt(n_ups)} × ({rectifier_factor} − 1)",
+                      n_kva + ups_extra, "kVA")
     crit1 = r.step("Criterion 1 — steady state with margin", "S_req1 = S1 × (1 + m)",
                    f"S_req1 = {fmt(crit_ups)} × (1 + {margin_pct}/100)",
                    crit_ups * (1 + margin_pct / 100), "kVA")
@@ -989,15 +1160,21 @@ def generator_sizing(ups_input_kva: float, ups_input_pf: float, rectifier_factor
                    "S_req2 = (S1 − S_motor,run + S_start) / k_transient",
                    f"S_req2 = ({fmt(crit_ups)} − {fmt(m_run_kva)} + {fmt(m_start)}) / {transient_capability}",
                    (crit_ups - m_run_kva + m_start) / transient_capability, "kVA")
-    base = max(crit1, crit2)
+    crit3 = r.step("Criterion 3 — engine power (kW) with margin, at the genset's rated PF 0.8",
+                   "S_req3 = P × (1 + m) / 0.8", f"S_req3 = {fmt(n_kw)} × (1 + {margin_pct}/100) / 0.8",
+                   n_kw * (1 + margin_pct / 100) / 0.8, "kVA")
+    base = max(crit1, crit2, crit3)
+    if crit3 >= max(crit1, crit2):
+        r.note("The engine's kW governs: the load PF is above the genset's rated 0.8, so real power "
+               "runs out before kVA.")
     alt_d = max(0.0, (altitude_m - 1000) / 100 * alt_derate_pct_per_100m)
     tmp_d = max(0.0, (ambient_c - 40) * temp_derate_pct_per_c)
     derate = r.step("Site derating factor (altitude > 1000 m, ambient > 40 °C)",
                     "k_d = (1 − alt% /100) × (1 − temp% /100)",
                     f"k_d = (1 − {fmt(alt_d)}/100) × (1 − {fmt(tmp_d)}/100)",
                     (1 - alt_d / 100) * (1 - tmp_d / 100), "")
-    req = r.step("Required genset capacity (N)", "S_req = max(S_req1, S_req2) / k_d",
-                 f"S_req = max({fmt(crit1)}, {fmt(crit2)}) / {fmt(derate)}", base / derate, "kVA")
+    req = r.step("Required genset capacity (N)", "S_req = max(S_req1, S_req2, S_req3) / k_d",
+                 f"S_req = max({fmt(crit1)}, {fmt(crit2)}, {fmt(crit3)}) / {fmt(derate)}", base / derate, "kVA")
 
     r.section("Genset selection")
     if unit_kva <= 0:
@@ -1009,16 +1186,28 @@ def generator_sizing(ups_input_kva: float, ups_input_pf: float, rectifier_factor
                f"{fmt(req)} kVA → {unit} kVA", unit, "kVA")
     else:
         unit = unit_kva
-        n = math.ceil(req / unit)
-    r.step("Units for capacity (N)", "N = ⌈S_req / S_unit⌉", f"N = ⌈{fmt(req)} / {fmt(unit)}⌉", n, "units")
-    total_units = r.step("Total units installed", "N + redundancy", f"{n} + {units_redundant}",
-                         n + units_redundant, "units")
+        n = max(math.ceil(req / unit), units_min)
+        if units_min:
+            r.inp("Working gensets, at least", units_min)
+    held = unit_kva > 0 and units_min > math.ceil(req / unit)
+    r.step("Units for capacity (N)", "N = ⌈S_req / S_unit⌉" + (", but at least the number entered" if held else ""),
+           f"N = ⌈{fmt(req)} / {fmt(unit)}⌉" + (f", at least {units_min}" if held else ""), n, "units")
+    if redundancy == "2N":
+        units_redundant = n
+    total_units = r.step("Total units installed", "2 × N" if redundancy == "2N" else "N + redundancy",
+                         f"{n} + {units_redundant}", n + units_redundant, "units")
     unit_kw = unit * 0.8
     r.step("Unit real-power rating (gensets rated at PF 0.8)", "P_unit = S_unit × 0.8",
            f"P_unit = {fmt(unit)} × 0.8", unit_kw, "kWe")
-    load_n = r.step("Loading with only N units (one redundant unit out)",
-                    "L_N = S_running / (N × S_unit) × 100",
-                    f"L_N = {fmt(run_kva)} / ({n} × {fmt(unit)}) × 100", run_kva / (n * unit) * 100, "%")
+    load_n = r.step("Loading with only N units (redundant units out)",
+                    "L_N = max(S / (N × S_unit), P / (N × P_unit)) × 100",
+                    f"L_N = max({fmt(n_kva)} / ({n} × {fmt(unit)}), {fmt(n_kw)} / ({n} × {fmt(unit_kw)})) × 100",
+                    max(n_kva / (n * unit), n_kw / (n * unit_kw)) * 100, "%")
+    if two_n and n > 1:
+        l_1 = r.step("One side lost and one more set out", "L = P / ((N − 1) × P_unit) × 100",
+                     f"L = {fmt(n_kw)} / ({n - 1} × {fmt(unit_kw)}) × 100", n_kw / ((n - 1) * unit_kw) * 100, "%")
+        if l_1 > 100:
+            r.note(f"No spare set inside a side: with one side lost, a further set failure gives {fmt(l_1)} %.")
     load_pct = r.step("Loading per unit, all installed units paralleled (normal operation)",
                       "L = S_running / (N_installed × S_unit) × 100",
                       f"L = {fmt(run_kva)} / ({total_units} × {fmt(unit)}) × 100",
@@ -1039,19 +1228,32 @@ def generator_sizing(ups_input_kva: float, ups_input_pf: float, rectifier_factor
                    "V_run = F × t × 1.10", f"V_run = {fmt(fuel_lph)} × {runtime_h:g} × 1.10",
                    fuel_lph * runtime_h * 1.10, "L")
     f_rated = n * unit_kw * sfc_l_per_kwh
+    if two_n:
+        # every quantity below is for one side: it must run the site alone for the full time
+        frac_n = min(max(n_kw / (n * unit_kw), 0.0), 1.0)
+        sfc_n = sfc_l_per_kwh * interp(frac_n, [(0.25, 1.236), (0.5, 1.045), (0.75, 0.99), (1.0, 1.0)])
+        v_run = r.step(f"Storage per side: {runtime_h:g} h carrying the site alone (+10 % unusable)",
+                       "V_run = P_side × SFC × t × 1.10",
+                       f"V_run = {fmt(n_kw)} × {fmt(sfc_n)} × {runtime_h:g} × 1.10",
+                       n_kw * sfc_n * runtime_h * 1.10, "L")
     v_nfpa = r.step("NFPA 110 basis: 133 % of class duration at full rated load (N units)",
                     "V_110 = N × P_unit × SFC × t × 1.33",
                     f"V_110 = {n} × {fmt(unit_kw)} × {sfc_l_per_kwh} × {runtime_h:g} × 1.33",
                     f_rated * runtime_h * 1.33, "L")
     tanks = max(int(bulk_tanks), 1)
     v_up = 0.0
-    if tanks > 1:
+    if two_n:
+        tanks = max(2, tanks + tanks % 2)  # the same number of tanks on each side
+    elif tanks > 1:
         v_up = r.step("Uptime Tier III/IV: 12 h at N with one bulk tank out of service",
                       "V_up = F_rated × 12 × tanks / (tanks − 1)",
                       f"V_up = {fmt(f_rated)} × 12 × {tanks} / {tanks - 1}",
                       f_rated * 12 * tanks / (tanks - 1), "L")
     tank = r.step("Bulk fuel storage required", "V = max(V_run, V_110, V_up)",
                   f"max({fmt(v_run)}, {fmt(v_nfpa)}, {fmt(v_up)})", max(v_run, v_nfpa, v_up), "L")
+    need_l = tank
+    if two_n:
+        tank = r.step("Bulk fuel storage, both sides", "V = 2 × V_side", f"2 × {fmt(tank)}", 2 * tank, "L")
     r.step("Bulk fuel storage (US gallons)", "gal = L / 3.785", f"gal = {fmt(tank)} / 3.785",
            tank / 3.785, "gal")
     day_tank = r.step(f"Day tank per genset ({day_tank_h:g} h at its full rated load)",
@@ -1065,23 +1267,26 @@ def generator_sizing(ups_input_kva: float, ups_input_pf: float, rectifier_factor
     r.out("gen_units", "Gensets installed", total_units, "units")
     r.out("gen_fuel_lph", "Fuel consumption", fuel_lph, "L/h")
     r.out("gen_tank_l", "Bulk fuel storage", tank, "L")
-    r.out("facility_kva", "Facility running kVA (for transformer)", run_kva, "kVA")
+    r.out("gen_loading_n_pct", "Loading with N sets only", load_n, "%")
+    r.out("facility_kva", "Total load at peak (for transformer)", run_kva, "kVA")
+    r.links |= {"n": n, "sides": 2 if two_n else 1, "n_ups_kva": n_ups, "all_mech_kw": mech_kw, "all_other_kw": other_kw}
     r.add_bom("Diesel generator set", total_units, "pcs",
-              f"{fmt(unit)} kVA / {fmt(unit_kw)} kWe, {fmt(voltage)} V, {rating_type} rating",
+              f"{fmt(unit)} kVA / {fmt(unit_kw)} kWe, {fmt(voltage)} V, {rating_type} rating, {spare_scheme}",
               "Generator")
     r.add_bom("Bulk fuel tanks", tanks, "pcs", f"{fmt(tank / tanks, 0)} L each, {fmt(tank, 0)} L total "
               f"({runtime_h:g} h, NFPA 110 / Uptime basis)", "Generator")
     r.add_bom("Day tanks", total_units, "pcs", f"≈{fmt(day_tank, 0)} L each", "Generator")
-    r.add_bom("ATS / paralleling switchgear", 1, "set",
-              f"{fmt(unit * total_units, 0)} kVA total, sync & load-share" if total_units > 1
+    line_ups, sets_each = (2, n) if two_n else (1, total_units)
+    r.add_bom("ATS / paralleling switchgear", line_ups, "set",
+              f"{fmt(unit * sets_each, 0)} kVA each, sync & load-share" if sets_each > 1
               else f"ATS ≥ {fmt(i_unit, 0)} A", "Generator")
     r.chart("bars", "Generator capacity", unit="kVA",
             items=[("Running load", run_kva, "s1"), ("Required (margin, derating)", req, "s2"),
                    (f"N = {n} unit{'s' if n != 1 else ''}", n * unit, "s3"), (f"Installed {total_units} units", total_units * unit, "s3")])
-    r.chart("bars", "Bulk fuel storage criteria", unit="L",
+    r.chart("bars", "Bulk fuel storage criteria" + (" (per side)" if two_n else ""), unit="L",
             items=[(f"{runtime_h:g} h at running load", v_run, "s1"), ("NFPA 110 (133 %)", v_nfpa, "s2")]
             + ([("Uptime 12 h, tank out", v_up, "s3")] if v_up else []),
-            limits=[(tank, "required")])
+            limits=[(need_l, "required")])
     if load_pct < 30:
         r.warn(f"Each paralleled unit runs at {fmt(load_pct)}% (< 30 %) — risk of wet-stacking; "
                "provide a load bank or load-dependent start/stop.")
@@ -1102,8 +1307,9 @@ def generator_sizing(ups_input_kva: float, ups_input_pf: float, rectifier_factor
         r.general_note("Lightly loaded UPS with leading PF can drive generators unstable — "
                        "check the alternator capability curve for leading PF.")
     r.general_note("Uptime Tier III/IV: engine generators must have no limit on consecutive run "
-                   "hours at N demand — ISO 8528-1 DCP or COP, or an OEM data-centre (DCC) "
-                   "rating with the manufacturer's site letter. Plain ESP standby does not qualify.")
+                   "hours at N demand. Ask for the manufacturer's letter stating unlimited hours at the site "
+                   "load, altitude and temperature: a DCP / DCC or prime label alone is not proof, and "
+                   "plain ESP standby does not qualify.")
     r.general_note("Motor starting: confirm with the genset's published motor-starting kVA at the "
                    "allowed voltage dip (and the ISO 8528-5 load-step class) — the transient "
                    "capability factor here is a placeholder.")
@@ -1117,10 +1323,14 @@ def generator_sizing(ups_input_kva: float, ups_input_pf: float, rectifier_factor
 # ===========================================================================
 # 6. Transformer & fault level
 # ===========================================================================
+LV_BUS = ["Paralleled", "Split (ties open)"]
+
+
 def transformer_sizing(load_kva: float, growth_pct: float, max_loading_pct: float,
                        primary_kv: float, secondary_v: float, z_pct: float,
                        source_mva: float, k_factor: float, x_r: float = 8.0,
-                       z_tol_pct: float | None = None, std: str = "IEC") -> Result:
+                       z_tol_pct: float | None = None, redundancy: str = "N", unit_kva: float = 0.0,
+                       lv_bus: str = "Paralleled", std: str = "IEC") -> Result:
     if load_kva <= 0:
         raise ValueError("Load must be > 0")
     if z_pct <= 0 or x_r <= 0:
@@ -1128,9 +1338,10 @@ def transformer_sizing(load_kva: float, growth_pct: float, max_loading_pct: floa
     if z_tol_pct is None:
         z_tol_pct = 7.5 if std == "NEC" else 0.0
     r = Result("Transformer Sizing & Short-Circuit Level", std)
-    r.inp("Facility load", load_kva, "kVA")
+    r.inp("Total load", load_kva, "kVA")
     r.inp("Growth margin", growth_pct, "%")
     r.inp("Max loading", max_loading_pct, "%")
+    r.inp("Redundancy", redundancy)
     r.inp("Primary voltage", primary_kv, "kV")
     r.inp("Secondary voltage (L-L)", secondary_v, "V")
     r.inp("Transformer impedance Uk / Z", z_pct, "%")
@@ -1145,21 +1356,29 @@ def transformer_sizing(load_kva: float, growth_pct: float, max_loading_pct: floa
     req = r.step("Required rating", "S_req = S_load × (1 + g) / loading",
                  f"S_req = {fmt(load_kva)} × (1 + {growth_pct}/100) / {max_loading_pct / 100}",
                  load_kva * (1 + growth_pct / 100) / (max_loading_pct / 100), "kVA")
-    st = next_size(req, sizes)
-    n_tx = 1
+    st = unit_kva if unit_kva > 0 else next_size(req, sizes)
+    n_tx = math.ceil(req / st) if st else 1
     if st is None:
         st = sizes[-1]
         n_tx = math.ceil(req / st)
-    r.step("Standard size selected", "next standard rating ≥ S_req",
-           f"{fmt(req)} → {n_tx} × {st} kVA", st, "kVA")
+    st = int(st) if float(st).is_integer() else st
+    r.step("Unit size selected", "entered unit size, N = ⌈S_req / S_unit⌉" if unit_kva > 0
+           else "next standard rating ≥ S_req", f"{fmt(req)} → {n_tx} × {st} kVA", st, "kVA")
+    installed = r.step("Transformers installed", redundancy,
+                       {"N+1": f"{n_tx} + 1", "2N": f"2 × {n_tx}"}.get(redundancy, f"{n_tx}"),
+                       {"N+1": n_tx + 1, "2N": 2 * n_tx}.get(redundancy, n_tx), "units")
+    # Units feeding one LV bus: all of them (one side of a 2N pair) unless the bus is split
+    n_par = 1 if lv_bus.startswith("Split") else installed // 2 if redundancy == "2N" else installed
+    if installed > 1:
+        r.step("Transformers feeding one LV bus", lv_bus, f"{n_par}", n_par, "units")
     i_sec, f, s = _current(st, secondary_v, "3-phase")
     r.step("Secondary full-load current", f, s, i_sec, "A")
     i_pri, f, s = _current(st, primary_kv * 1000, "3-phase")
     r.step("Primary full-load current", f, s, i_pri, "A")
 
     r.section("Maximum short-circuit at LV terminals (three-phase bolted fault)")
-    isc_inf = r.step("Infinite-bus fault current (nominal Z)", "Isc = I_FL / (Z%/100)",
-                     f"Isc = {fmt(i_sec)} / ({z_pct}/100)", i_sec / (z_pct / 100) / 1000, "kA")
+    isc_inf = r.step("Infinite-bus fault current (nominal Z)", "Isc = n × I_FL / (Z%/100)",
+                     f"Isc = {n_par} × {fmt(i_sec)} / ({z_pct}/100)", n_par * i_sec / (z_pct / 100) / 1000, "kA")
     z_t = z_pct / 100
     if std == "NEC":
         # ANSI practice for maximum duty: minimum impedance within tolerance, no voltage factor.
@@ -1183,9 +1402,14 @@ def transformer_sizing(load_kva: float, growth_pct: float, max_loading_pct: floa
                      "pu")
     else:
         z_s = 0.0
-    isc = r.step("Maximum fault current", "Isc = c_max × I_FL / (z_t + z_s)",
-                 f"Isc = {c_max:g} × {fmt(i_sec)} / ({fmt(z_eff)} + {fmt(z_s)})",
-                 c_max * i_sec / (z_eff + z_s) / 1000, "kA")
+    isc_unit = c_max * i_sec / (z_eff + z_s) / 1000
+    if n_par > 1:
+        r.step("Maximum fault current of one transformer alone", "Isc,1 = c_max × I_FL / (z_t + z_s)",
+               f"Isc,1 = {c_max:g} × {fmt(i_sec)} / ({fmt(z_eff)} + {fmt(z_s)})", isc_unit, "kA")
+    # Paralleled units share the source impedance, so the bus sees slightly less than n × Isc,1.
+    isc = r.step("Maximum fault current on the LV bus", "Isc = c_max × n × I_FL / (z_t + n × z_s)",
+                 f"Isc = {c_max:g} × {n_par} × {fmt(i_sec)} / ({fmt(z_eff)} + {n_par} × {fmt(z_s)})",
+                 c_max * n_par * i_sec / (z_eff + n_par * z_s) / 1000, "kA")
     kappa = r.step("Peak factor (IEC 60909-0)", "κ = 1.02 + 0.98 × e^(−3 / (X/R))",
                    f"κ = 1.02 + 0.98 × e^(−3/{x_r:g})", 1.02 + 0.98 * math.exp(-3 / x_r), "")
     peak = r.step("Peak (asymmetric) fault current", "ip = κ × √2 × Isc",
@@ -1207,7 +1431,8 @@ def transformer_sizing(load_kva: float, growth_pct: float, max_loading_pct: floa
                f"{fmt(duty)} → {breaker_ka}", breaker_ka, "kA")
         r.ok(f"Downstream switchgear interrupting rating ≥ {breaker_ka} kA "
              f"(Isc {fmt(isc)} kA, X/R {x_r:g}).")
-        if duty > UL_BREAKER_KA[-1]:
+        too_high = duty > UL_BREAKER_KA[-1]
+        if too_high:
             r.warn("Fault duty exceeds the largest standard rating — use current-limiting "
                    "devices, higher-impedance or split transformers.")
     else:
@@ -1222,7 +1447,8 @@ def transformer_sizing(load_kva: float, growth_pct: float, max_loading_pct: floa
                making_n(breaker_ka) * breaker_ka, "kA peak")
         r.ok(f"Downstream switchgear Icu ≥ {breaker_ka} kA and Icm ≥ {fmt(peak)} kA peak "
              f"(Isc {fmt(isc)} kA).")
-        if isc > IEC_BREAKER_KA[-1] or peak > making_n(IEC_BREAKER_KA[-1]) * IEC_BREAKER_KA[-1]:
+        too_high = isc > IEC_BREAKER_KA[-1] or peak > making_n(IEC_BREAKER_KA[-1]) * IEC_BREAKER_KA[-1]
+        if too_high:
             r.warn("Fault level exceeds the largest standard rating — use current-limiting "
                    "devices, higher-impedance or split transformers.")
     sym = [("Nominal Z, infinite bus", isc_inf, "neutral"), ("Maximum fault Isc", isc, "s1")]
@@ -1234,9 +1460,11 @@ def transformer_sizing(load_kva: float, growth_pct: float, max_loading_pct: floa
     if std != "NEC":
         pk.append(("Making capacity Icm", making_n(breaker_ka) * breaker_ka, "s3"))
     r.chart("bars", "Peak (asymmetric) current", unit="kA peak", items=pk)
-    if n_tx > 1:
-        r.warn(f"{n_tx} transformers: if they can run in parallel (bus tie closed), the fault "
-               f"level is about {n_tx}× this value — rate the common switchgear for it.")
+    if n_par > 1:
+        r.note(f"{n_par} transformers in parallel on one LV bus: the fault current above is their total.")
+    elif installed > 1:
+        r.warn("Fault level is for one transformer per LV bus: interlock the bus ties so that two "
+               "transformers can never feed the same bus.")
     r.section("Losses")
     losses = st * 0.012 * n_tx
     r.step("Approx. transformer losses at full load (≈ 1.2 %, rough — use the EU Ecodesign "
@@ -1245,24 +1473,29 @@ def transformer_sizing(load_kva: float, growth_pct: float, max_loading_pct: floa
 
     r.out("tx_kva", "Transformer rating", st, "kVA")
     r.out("tx_count", "Number of transformers (N)", n_tx)
+    r.out("tx_installed", "Transformers installed", installed)
     r.out("tx_i_secondary", "Secondary full-load current", i_sec, "A")
     r.out("isc_ka", "LV short-circuit current", isc, "kA")
+    r.out("isc_unit_ka", "Fault current of one transformer", isc_unit, "kA")
+    r.links["fault_too_high"] = float(too_high)
+    r.links["sides"] = 2 if redundancy == "2N" else 1
     r.out("ip_ka", "Peak short-circuit current", peak, "kA")
     r.out("breaker_ka", "Switchgear short-circuit rating", breaker_ka, "kA")
-    r.add_bom("Distribution transformer", n_tx, "pcs",
+    r.add_bom("Distribution transformer", installed, "pcs",
               f"{st} kVA, {primary_kv} kV/{fmt(secondary_v)} V, "
               + ("delta–grounded wye" if std == "NEC" else "Dyn11") + f", Z {z_pct}%"
               + (f", K-{k_factor:g}" if k_factor > 1 else ""),
               "MV/LV")
-    r.add_bom("LV main switchboard incomer ACB", n_tx, "pcs",
+    r.add_bom("LV main switchboard incomer ACB", installed, "pcs",
               f"{next_size(i_sec, [630, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6300]) or 6300} A, "
               + (f"interrupting rating ≥ {breaker_ka} kA" if std == "NEC"
                  else f"Icu ≥ {breaker_ka} kA, Icm ≥ {fmt(peak)} kA pk"), "MV/LV")
-    r.add_bom("MV ring-main unit / switchgear panel", n_tx, "pcs",
+    r.add_bom("MV ring-main unit / switchgear panel", installed, "pcs",
               f"{primary_kv} kV, fused/VCB protection", "MV/LV")
     r.general_note("K-factor ratings (UL 1561) apply to dry-type LV transformers such as PDU "
                    "transformers feeding IT loads (K-4 to K-13). For the MV/LV service "
                    "transformer feeding IGBT UPS, check harmonic derating per IEEE C57.110 / "
                    "IEC 60076-1 instead.")
-    r.general_note("For 2N topologies provide two transformers each sized for the full load.")
+    r.general_note("2N: two independent transformer groups, each sized for the full load, on separate "
+                   "LV boards (keep the tie open).")
     return r

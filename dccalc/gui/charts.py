@@ -348,14 +348,13 @@ def _draw_layout(self, w: int, h: int) -> None:
 
     rect(0, 0, L, B, fill="#f7f9fb", outline=INK2, width=2)
     v = wp
-    placed = 0
     for i in range(rows):
         if i > 0:  # aisle before this row: cold between fronts (odd gaps), hot between backs
             cold = i % 2 == 1
             aw = wc if cold else wh
             aisle(v, aw, cold)
             v += aw
-        n_here = min(per_row, racks - placed)
+        n_here = sp["counts"][i]
         # even rows (0-based) have their back towards the previous wall/aisle, odd rows the next
         back_top = i % 2 == 0
         wall_side = i == 0 or (i == rows - 1 and rows % 2 == 0)
@@ -374,7 +373,6 @@ def _draw_layout(self, w: int, h: int) -> None:
         if hac and wall_side:
             tip += " — back to the wall: chimneys or wall-side enclosure"
         self.hits.append((box, tip))
-        placed += n_here
         v += rd
     if rows % 2 == 1:  # last row faces the wall: its cold aisle
         aisle(v, wc, True)

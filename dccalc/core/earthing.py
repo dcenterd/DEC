@@ -81,6 +81,10 @@ def earthing_design(soil_rho: float, target_ohm: float, rod_len_m: float, rod_di
     r.inp("White space (SRG / MCBN area)", f"{ws_len_m} × {ws_wid_m} m @ {mesh_spacing_m} m mesh")
     r.inp("Racks / TGBs / other bonded equipment", f"{racks} / {tgb_count} / {equipment_items}")
 
+    if ws_len_m * ws_wid_m > bldg_len_m * bldg_wid_m:
+        r.warn(f"White space {fmt(ws_len_m)} × {fmt(ws_wid_m)} m is larger than the building "
+               f"{fmt(bldg_len_m)} × {fmt(bldg_wid_m)} m — correct the building size.")
+
     d_rod = rod_dia_mm / 1000
     ring_l = bldg_len_m + 2 * ring_offset_m
     ring_w = bldg_wid_m + 2 * ring_offset_m

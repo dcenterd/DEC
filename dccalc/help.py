@@ -45,9 +45,11 @@ HELP: dict[str, str] = {
                          "for continuous loads.",
     "load.kw_per_rack": "Average power per rack at design. Enterprise 5–10 kW, high density 15–30 kW, "
                         "AI/GPU 40 kW and more.",
+    "load.rack_types": "For racks with different loads: one line per rack type, for example 48 racks of 7 kW and 12 racks of 6 kW. "
+                       "Total and average are filled in, and the rack PDUs are sized for each type.",
     "load.diversity": "Racks rarely all run at full power together. 0.9 means the real total is 90 % "
                       "of the sum of nameplates (0.8–1.0 typical).",
-    "load.pue": "Power Usage Effectiveness = total facility power ÷ IT power. 1.0 is perfect; modern "
+    "load.pue": "Power Usage Effectiveness = total load ÷ IT load. 1.0 is perfect; modern "
                 "sites 1.2–1.5.",
     "load.area_per_rack": "Used only with the 'Fixed area per rack' method: floor area per rack "
                           "including its share of aisles (2–3 m² typical).",
@@ -63,6 +65,7 @@ HELP: dict[str, str] = {
                       "cable management. US: 24 in = 610 mm.",
     "load.rack_d_mm": "Rack depth: 1000-1200 mm for servers (1070 mm = 42 in); deeper racks give "
                       "room for PDUs and cables at the back.",
+    "load.rows": "Rows the racks stand in. The racks are spread evenly over them. Blank: the rows follow from \"Racks per row\".",
     "load.racks_per_row": "Most racks in one row. Rows longer than about 10-15 racks need "
                           "intermediate crossings for escape routes; the last row may be part-filled.",
     "load.cold_aisle_mm": "Aisle between rack fronts (cold air supply). 1200 mm (4 ft, two "
@@ -89,7 +92,7 @@ HELP: dict[str, str] = {
     "ups.input_tol_pct": "How far the input voltage may sag below nominal; the maximum input "
                          "current is worked out at this low-line voltage.",
     "ups.battery_basis": "UPS rating: battery carries the full rated kW of the N modules (usual "
-                         "specification, IEEE 1184). Design load: only today's IT load.",
+                         "specification, IEEE 1184). Design load: the load chosen above, incl. growth.",
     "ups.load_kw": "Critical IT load the UPS must carry without a break.",
     "ups.load_pf": "Power factor of the IT load the UPS supplies.",
     "ups.ups_pf": "UPS output rating in kW per kVA. Modern UPSs are 0.9–1.0 (a 100 kVA unit gives "
@@ -138,7 +141,8 @@ HELP: dict[str, str] = {
     "battery.design_margin": "Extra reserve for load growth and uncertainty (1.1–1.25 typical). Used "
                              "in sizing mode only.",
     "battery.rate_availability_pct": "Share of the rated Ah available at a fast (minutes) "
-                                     "discharge. Blank = typical value: VRLA 55 %, Li-ion 95 %, NiCd "
+                                     "discharge. Blank = typical value: VRLA by runtime when sizing (28 % at 5 min, 42 % at 10, 52 % at 15) and 55 % in "
+                                     "runtime mode, Li-ion 95 %, NiCd "
                                      "70 %. Best: adjust until the runtime matches the datasheet.",
     "battery.block_ah": "Rated capacity of one battery block or module, from its datasheet.",
 
@@ -154,8 +158,8 @@ HELP: dict[str, str] = {
                        "design temperatures (from the manufacturer's selection data).",
     "cooling.redundant_units": "Spare cooling units (N+1 = one spare).",
     "cooling.chw_dt_c": "Chilled-water temperature rise through the coils (5–8 K typical).",
-    "cooling.cop": "Coefficient of Performance: kW of heat removed per kW of electricity. Chillers "
-                   "3–6, with free cooling higher.",
+    "cooling.cop": "Coefficient of Performance of the whole plant incl. fans and pumps, at your hottest day: kW of "
+                   "heat removed per kW of electricity. Air-cooled at 40 °C about 2.3-3.2; higher in cool weather.",
 
     # ---------------------------------------------------------------- RH / dew point
     "psychro.ashrae_class": "ASHRAE TC 9.9 class of the IT equipment: A1 enterprise (15-32 °C), A2 "
@@ -219,6 +223,7 @@ HELP: dict[str, str] = {
     "generator.alt_derate_pct_per_100m": "Output lost per 100 m above 1000 m (from the engine datasheet).",
     "generator.temp_derate_pct_per_c": "Output lost per °C above 40 °C (from the engine datasheet).",
     "generator.units_redundant": "Spare generators (N+1 = one spare).",
+    "generator.units_min": "Run at least this many sets (per side for 2N), even if fewer would be enough. 0 = as needed.",
     "generator.unit_kva": "Size of one generator; 0 lets the tool choose a standard size.",
     "generator.voltage": "Generator output voltage.",
     "generator.sfc_l_per_kwh": "Specific fuel consumption: litres of diesel per kWh produced "
@@ -226,7 +231,7 @@ HELP: dict[str, str] = {
     "generator.runtime_h": "Hours the stored fuel must last without delivery (24–72 h typical).",
 
     # ---------------------------------------------------------------- Transformer
-    "transformer.load_kva": "Total facility load the transformer supplies, in kVA.",
+    "transformer.load_kva": "Total load the transformer supplies (IT, cooling, losses, lighting), in kVA.",
     "transformer.primary_kv": "Medium-voltage supply from the utility (e.g. 11 kV, 13.8 kV, 20 kV).",
     "transformer.secondary_v": "Low-voltage output feeding the building (400 V or 480 V).",
     "transformer.z_pct": "Impedance Uk: voltage drop inside the transformer at full load. It limits "
@@ -258,6 +263,42 @@ HELP: dict[str, str] = {
                             "derating. Leave clear for 3-wire feeders such as a UPS input.",
     "cable.terminal_c": "NEC 110.14(C): equipment terminals for circuits ≤ 100 A are 60 °C unless "
                         "marked 75 °C. Auto applies the 60 °C column to circuits ≤ 100 A.",
+    "battery.systems": "Independent UPS systems, each with its own full battery: 1 for N or N+1, 2 for 2N. "
+                       "Multiplies the battery quantities.",
+    "battery.max_c_rate": "Highest discharge rate the battery allows (power ÷ rated energy). UPS-grade LFP "
+                          "modules are often about 4-6 C; it can add strings at short runtimes. Blank = no limit.",
+    "generator.redundancy": "N+x adds x spare gensets; 2N installs two complete sets, each able to carry the site.",
+    "generator.side_lost_kva": "2N with isolated sides: charger input of one UPS system. It disappears when "
+                               "its side is lost, so the surviving side does not carry it. 0 = carry everything.",
+    "ups.scope": "What the UPS and its battery keep running when the mains fail. IT load only: smallest battery. IT load + lighting: "
+                 "cooling stays on the grid and generators. IT + cooling fans & pumps: advised above about 4 kW per rack."
+                 " All loads: also compressors, lighting and other loads; needs a much larger "
+                 "UPS and battery. The same setting is shown in the Battery tab.",
+    "ups.lighting_kw": "Lighting load, from the Lighting tab. Used only with the choice IT load + lighting.",
+    "ups.cooling_kw": "Electrical load of the cooling plant, from the Cooling tab. Used only with all loads on the UPS.",
+    "ups.liquid_kw": "Pumps and heat rejection of the liquid cooling, from the Liquid tab. Used only with all loads on the UPS.",
+    "ups.other_kw": "Lighting, BMS and other loads, from the Generator tab. Used only with all loads on the UPS.",
+    "generator.ups_other_kw": "Lighting, other and liquid-cooling loads that the UPS feeds. They are in the UPS input already, so "
+                              "they are not counted twice.",
+    "energy.ups_extra_kw": "Cooling and other loads fed by the UPS. They add to its losses.",
+    "ups.mech_ups_pct": "Cooling-unit fans and chilled-water pumps kept running by the UPS, as a share of the IT "
+                        "load (about 5 %). Needed above about 4 kW per rack.",
+    "cooling.unit_type": "Room units (CRAH) stand beside the hall; in-row units stand between the racks. "
+                         "DX units (CRAC) have their own compressor and outdoor condenser and need no chilled water.",
+    "cooling.unit_airflow_m3h": "Largest airflow of one unit from its datasheet. A unit can only carry the heat "
+                                "its air can move at the chosen ΔT. Blank = capacity only.",
+    "cooling.ups_mech_kw": "Fans and pumps already counted in the UPS load, so the generator does not count them twice.",
+    "cooling.cold_aisle_m2": "Cold-aisle floor area, to check that enough floor tiles fit. Comes from IT Load.",
+    "cooling.buffer_min": "Minutes of cooling stored in a chilled-water tank while the chillers restart: "
+                          "10-15 min is typical, 4-5 min for quick-start chillers. 0 = no tank.",
+    "cooling.redundancy": "N+x adds x spare units; 2N installs two complete cooling systems.",
+    "transformer.redundancy": "N: just enough units. N+1: one spare. 2N: two groups, each able to carry the site.",
+    "transformer.unit_kva": "Rating of one transformer; the number of units follows. 0 selects the next standard size.",
+    "transformer.lv_bus": "Paralleled: the units feed one bus, so their fault currents add up. Split: each "
+                          "unit has its own bus section and interlocked, open ties.",
+    "cable.feeders": "Equal, separate feeders that share the load, each with its own breaker. 0 uses the fewest "
+                     "that work: one, or more when the current is too large for one feeder.",
+    "cable.systems": "Identical UPS systems fed this way (2 for 2N). Multiplies the material quantities only.",
     "cable.parallel_runs": "Cables in parallel per phase for large currents; 0 lets the tool choose.",
     "cable.clear_time_s": "Time for the breaker to clear a fault; the cable must survive the heat until then.",
     "cable.continuous": "NEC: loads running 3 h or more need breakers and cables sized at 125 %.",
@@ -314,6 +355,136 @@ HELP: dict[str, str] = {
     "convert.voltage": "Voltage used for kW / kVA / kVAR ↔ amps (line-to-line for 3-phase).",
     "convert.pf": "Power factor used between kW, kVA, kVAR and amps (IT loads ≈ 0.95-0.99).",
     "convert.phase": "3-phase: I = kVA×1000/(√3·V); 1-phase: I = kVA×1000/V; DC: PF = 1.",
+    # ------------------------------------------------- planning tabs
+    'load.whitespace_pct': 'White space as a share of the whole building; the rest is plant rooms, offices and corridors. 50 % is a common first estimate.',
+    'cooling.liquid_kw': 'IT heat that goes to liquid cooling instead of the room air. Comes from the Liquid tab when that is used in the design.',
+    'generator.liquid_kw': 'Pumps and heat rejection of the liquid cooling. Comes from the Liquid tab when that is used in the design.',
+    'liquid.use': 'Ticked: the servers are liquid-cooled, and the cooling, generator, PUE and cost tabs use this result. Not ticked: air cooling only, and this tab is a what-if. The room cooling type (chilled water or DX) is chosen in the Cooling tab and takes the rest of the heat.',
+    'liquid.it_share_pct': 'Share of the IT load that sits in liquid-cooled racks. 100 % = every rack.',
+    'liquid.capture_pct': 'Part of the heat of those racks that goes to the liquid. Direct-to-chip is typically 70–80 %; the rest stays in the air.',
+    'liquid.coolant': 'PG25 is the usual direct-to-chip coolant. It carries a little less heat than water.',
+    'liquid.dt_k': 'Coolant return minus supply temperature. 10 K gives about 1.5 L/min per kW.',
+    'liquid.cdu_kw': 'Rating of one coolant distribution unit at your approach temperature, from its datasheet.',
+    'liquid.redundancy': 'Spare CDUs. N = just enough, N+1 = one spare, 2N = two complete sets.',
+    'liquid.approach_k': 'How much warmer the rack loop is than the facility water. A smaller approach needs a larger heat exchanger.',
+    'liquid.head_kpa': 'Pressure the CDU pumps must overcome: cold plates, hoses, manifolds and pipes.',
+    'liquid.pump_eff_pct': 'Combined efficiency of pump, motor and drive.',
+    'liquid.fws_c': 'Temperature of the water supplied to the CDUs. Warm water (40 °C or more) can often be made without chillers.',
+    'liquid.ambient_c': 'Hottest outdoor temperature. Decides whether dry coolers are enough.',
+    'liquid.dry_approach_k': 'How much warmer the dry-cooler water is than the outdoor air.',
+    'genstep.unit_kva': 'Rating of one generator, from the Generator tab.',
+    'genstep.sets': 'Generators already running in parallel when the load is connected. Use the number needed, without the spare (per side for 2N).',
+    'genstep.xd_pct': 'Alternator transient reactance, from its datasheet; typically 15–25 %. Lower gives a smaller voltage dip.',
+    'genstep.max_step_pct': 'Largest load the engine accepts in one step, from the maker. Highly turbocharged engines accept less.',
+    'genstep.iso_class': 'ISO 8528-5 class: allowed voltage dip is 25 % (G1), 20 % (G2) or 15 % (G3). G3 is usual for data centres.',
+    'genstep.ups_kva': 'UPS input including battery charging, from the Generator tab.',
+    'genstep.ups_steps': 'Steps in which the UPS takes its load from the generator (walk-in, or one UPS after the other).',
+    'genstep.mech_kw': 'Cooling plant load on the generators.',
+    'genstep.mech_steps': 'Number of groups in which chillers and pumps restart.',
+    'genstep.mech_start': 'How the chillers and pumps start. Direct-on-line draws about 7 times the running current.',
+    'genstep.other_kw': 'Lighting, controls and other loads, connected first.',
+    'energy.location': 'Nearest city with weather data, or your own monthly means. Used for the yearly result only, not for sizing.',
+    'energy.hot_month_c': 'Mean day-and-night temperature of the hottest month. Used only with your own climate values.',
+    'energy.cold_month_c': 'Mean day-and-night temperature of the coldest month. Used only with your own climate values.',
+    'energy.rh_pct': 'Mean outdoor relative humidity. Matters for cooling towers. Used only with your own climate values.',
+    'energy.system': 'How the heat leaves the building. The result compares all five systems.',
+    'energy.supply_c': 'Chilled-water supply temperature. Warmer water gives many more hours of free cooling.',
+    'energy.approach_k': 'How much colder the outdoor air must be than the chilled-water supply for full free cooling.',
+    'energy.cop': 'Cooling kW per electrical kW of the whole plant at the design temperature.',
+    'energy.ambient_c': 'Outdoor temperature for which that COP is valid.',
+    'energy.cop_wc': 'COP of a water-cooled chiller alone, at 30 °C condenser water.',
+    'energy.coc': 'How many times the tower water is concentrated before it is drained. Higher saves water; 3–7 is common.',
+    'energy.avg_util_pct': 'Mean IT load over the year as a share of the design load.',
+    'energy.ups_eff_pct': 'UPS efficiency at the average load, which can be lower than at full load.',
+    'energy.dist_loss_pct': 'Losses in cables and PDUs after the UPS.',
+    'energy.tx_loss_pct': 'Losses in transformers and main switchgear.',
+    'energy.other_kw': 'Lighting, controls and offices, as a yearly average.',
+    'energy.liquid_kw': 'Design heat taken by liquid cooling, from the Liquid tab.',
+    'energy.liquid_pump_kw': 'CDU pump power, running all year.',
+    'energy.fws_c': 'Facility water temperature for the CDUs.',
+    'energy.liquid_dt_k': 'Temperature rise of the facility water.',
+    'energy.dry_approach_k': 'How much warmer the dry-cooler water is than the outdoor air.',
+    'energy.water_price': 'Price of make-up water including drainage. 0 = not counted.',
+    'energy.target_pue': 'Compared with the result. Comes from the IT Load tab.',
+    'uptime.tier': 'Selecting a Tier fills in its often-quoted uptime and checks the arrangement: spare units, second power path, separate A and B systems. Typing another % changes this to Own value.',
+    'uptime.target_pct': 'Filled in by the Tier, or type your own, for example 99.99. The tab shows the downtime it allows per year, month, week and day, and which design reaches it. 99.982 % (95 minutes per year) is often quoted for Tier III; 99.99 % allows 53.',
+    'uptime.planned_h': 'Hours per year the site is shut down for maintenance. 0 if everything can be serviced while running.',
+    'uptime.ups_systems': '1 = one power path, 2 = separate A and B paths (2N).',
+    'uptime.gen_sides': '2 if each side of a 2N system has its own generators, otherwise 1.',
+    'uptime.cool_systems': '2 for two complete cooling systems, otherwise 1.',
+    'uptime.ch_n': 'Chillers needed to carry the load. 0 for DX units, which have no chillers.',
+    'uptime.utility_mtbf': 'Mean time between utility outages. Ask your utility company; 4,478 h is about 2 outages per year.',
+    'uptime.utility_mttr': 'Mean length of a utility outage.',
+    'uptime.start_fail_pct': 'Share of starts on which a generator fails to start. Assumption; monthly tests under load keep it low.',
+    'uptime.beta_pct': 'Share of failures that take down the spare or the other side too: common controls, fuel, software, human error. Assumption; 1–10 % is usual.',
+    'uptime.batt_fail_pct': 'Chance that the battery does not carry the load during an outage. Assumption; battery monitoring lowers it.',
+    'uptime.recovery_h': 'Time until the IT services run again after a power drop.',
+    'cost.years': 'Period of the comparison.',
+    'cost.discount_pct': "Yearly rate that turns future money into today's value.",
+    'cost.escalation_pct': 'Yearly rise of energy and maintenance prices.',
+    'cost.energy_cost': 'First-year electricity and water cost, from the PUE/Water tab.',
+    'cost.maint_pct': 'Yearly maintenance as a share of the equipment price.',
+    'cost.battery_life': 'Years until the batteries are replaced. VRLA is typically 5–8 years, Li-ion 10–15.',
+    'cost.install_pct': 'Installation, engineering and commissioning as a share of the equipment price.',
+    'cost.price_other': 'Anything not listed: switchgear, cables, fire protection, permits.',
+    'cost.battery_kwh': 'Nominal battery energy of one UPS system; counted twice for 2N.',
+    'cost.price_ups': 'Your price for UPS, per kVA installed. DEC has no price list.',
+    'cost.price_battery': 'Your price for batteries, per kWh installed. DEC has no price list.',
+    'cost.price_gen': 'Your price for generators, per kVA installed. DEC has no price list.',
+    'cost.price_tx': 'Your price for transformers, per kVA installed. DEC has no price list.',
+    'cost.price_cool': 'Your price for cooling units, per kW installed. DEC has no price list.',
+    'cost.price_chiller': 'Your price for chillers, per kW installed. DEC has no price list.',
+    'cost.price_liquid': 'Your price for CDUs, piping and dry coolers, per kW of heat. DEC has no price list.',
+    'cost.price_rack': 'Your price for one rack with its PDUs. DEC has no price list.',
+    'cost.price_building': 'Your price for building, per m² of gross area. DEC has no price list.',
+    'uptime.gen_mtbf': "Mean time between failures of one generator. Default: US Army survey TM 5-698-5; use the maker's data if you have it.",
+    'uptime.gen_mttr': 'Mean time to repair one generator, including waiting for parts and staff.',
+    'uptime.tx_mtbf': "Mean time between failures of one transformer. Default: US Army survey TM 5-698-5; use the maker's data if you have it.",
+    'uptime.tx_mttr': 'Mean time to repair one transformer, including waiting for parts and staff.',
+    'uptime.ats_mtbf': "Mean time between failures of one transfer switch. Default: US Army survey TM 5-698-5; use the maker's data if you have it.",
+    'uptime.ats_mttr': 'Mean time to repair one transfer switch, including waiting for parts and staff.',
+    'uptime.dp_mtbf': "Mean time between failures of one distribution panel. Default: US Army survey TM 5-698-5; use the maker's data if you have it.",
+    'uptime.dp_mttr': 'Mean time to repair one distribution panel, including waiting for parts and staff.',
+    'uptime.ups_mtbf': "Mean time between failures of one UPS module. Default: US Army survey TM 5-698-5; use the maker's data if you have it.",
+    'uptime.ups_mttr': 'Mean time to repair one UPS module, including waiting for parts and staff.',
+    'uptime.cool_mtbf': "Mean time between failures of one cooling unit. Default: US Army survey TM 5-698-5; use the maker's data if you have it.",
+    'uptime.cool_mttr': 'Mean time to repair one cooling unit, including waiting for parts and staff.',
+    'uptime.chiller_mtbf': "Mean time between failures of one chiller. Default: US Army survey TM 5-698-5; use the maker's data if you have it.",
+    'uptime.chiller_mttr': 'Mean time to repair one chiller, including waiting for parts and staff.',
+    'uptime.ups_n': 'UPS modules needed to carry the load in one system.',
+    'uptime.ups_total': 'UPS modules installed in one system, spares included.',
+    'uptime.gen_n': 'Generators needed to carry the load, without spares (per side if each side has its own).',
+    'uptime.gen_total': 'All generators on site, spares included.',
+    'uptime.tx_n': 'Transformers needed to carry the load (per side for 2N).',
+    'uptime.tx_total': 'All transformers on site.',
+    'uptime.cool_n': 'Cooling units needed (per system).',
+    'uptime.cool_total': 'All cooling units, spares included.',
+    'uptime.ch_total': 'All chillers, spares included. 0 for DX.',
+    'energy.chw_dt_c': 'Chilled-water return minus supply temperature. A larger rise gives more partial free cooling.',
+    'cost.ups_n': 'UPS modules needed; used for the N, N+1 and 2N comparison.',
+    'cost.ups_kva': 'Rating of one UPS module.',
+    'cost.gen_n': 'Generators needed; used for the N, N+1 and 2N comparison.',
+    'cost.gen_kva': 'Rating of one generator.',
+    'cost.tx_n': 'Transformers needed; used for the N, N+1 and 2N comparison.',
+    'cost.tx_kva': 'Rating of one transformer.',
+    'cost.cool_n': 'Cooling units needed; used for the N, N+1 and 2N comparison.',
+    'cost.cool_kw': 'Rating of one cooling unit.',
+    'cost.ch_n': 'Chillers needed; 0 for DX.',
+    'cost.ch_kw': 'Duty of one chiller.',
+    'cost.liquid_kw': 'Heat taken by liquid cooling, from the Liquid tab.',
+    'cost.building_m2': 'Whole building, from the IT Load tab.',
+    "genstep.ups_pf": "Power factor at the UPS input; about 0.99 for modern UPSs.",
+    "genstep.mech_pf": "Power factor of the running chillers, pumps and fans; about 0.85.",
+    "genstep.other_pf": "Power factor of lighting and small loads; about 0.9.",
+    "energy.tariff": "Average price of one kWh. Comes from the IT Load tab.",
+    "energy.co2_factor": "CO₂ per kWh of your electricity supply. Comes from the IT Load tab.",
+    'uptime.tx_sides': '2 if each side of a 2N system has its own transformers, otherwise 1.',
+    'cost.ups_systems': '1 = one UPS system, 2 = separate A and B systems (2N).',
+    'cost.ups_total': 'UPS modules installed in one system, spares included.',
+    'cost.gen_total': 'All generators on site; these are priced.',
+    'cost.tx_total': 'All transformers on site; these are priced.',
+    'cost.cool_total': 'All cooling units on site; these are priced.',
+    'cost.ch_total': 'All chillers on site; these are priced. 0 for DX.',
     "convert.dt_k": "Temperature rise used to turn an air or water flow into cooling capacity "
                     "(air ≈ 10-15 K, chilled water ≈ 6-10 K).",
 
@@ -349,7 +520,8 @@ HELP: dict[str, str] = {
     "capacity.cool_unit_kw": "Net sensible cooling of one unit at your design temperatures.",
     "capacity.cool_units": "Cooling units installed, including spares.",
     "capacity.cool_redundant": "How many of them are spares (N+1 = one).",
-    "capacity.cop": "kW of heat removed per kW of electricity for the whole cooling plant (3–6).",
+    "capacity.cop": "kW of heat removed per kW of electricity for the whole cooling plant on the hottest day "
+                    "(air-cooled at 40 °C about 2.3-3.2).",
     "capacity.gen_part": "Generator model. Gensets are not looked up online: import the maker's "
                          "datasheet PDF or enter the rating.",
     "capacity.gen_unit_kva": "Rating of one generator. Use the prime/continuous rating for data centres.",
@@ -363,7 +535,7 @@ HELP: dict[str, str] = {
     "capacity.tr_redundancy": "N = all share load; N+1 = one spare; 2N = A and B, each able to carry "
                               "everything.",
     "capacity.tr_max_loading_pct": "Highest loading you allow on the transformers (80 % typical).",
-    "capacity.facility_pf": "Power factor of the whole facility load, for converting kW to kVA.",
+    "capacity.facility_pf": "Power factor of the total load, for converting kW to kVA.",
     "capacity.lighting_kw": "Lighting in the white space; it also adds heat to remove.",
     "capacity.other_kw": "BMS, security, offices and other non-IT loads (not in white-space heat).",
 }
@@ -392,7 +564,7 @@ A       Ampere, electric current. 3-phase: I = kVA × 1000 ÷ (√3 × V).
 L-L/L-N Line-to-line / line-to-neutral voltage (400/230 V, 480/277 V, 208/120 V).
 IT load Power used by servers, storage and network equipment.
 Non-IT  Everything else: cooling, UPS and cable losses, lighting, offices.
-PUE     Power Usage Effectiveness = total facility kW ÷ IT kW (1.0 = perfect).
+PUE     Power Usage Effectiveness = total load kW ÷ IT kW (1.0 = perfect).
 DCiE    1 ÷ PUE, as a percentage.
 UPS     Uninterruptible Power Supply: batteries + inverter, no break on mains failure.
 PDU     Power Distribution Unit. Rack PDU = power strip in the rack;
@@ -455,7 +627,9 @@ Design margin K_margin — reserve for load growth and uncertainty (sizing only)
   typically 1.10–1.25.
 
 Capacity at rate — share of the rated (C10) Ah the battery gives at a fast,
-  minutes-long discharge. Defaults: VRLA 55 %, Li-ion 95 %, NiCd 70 %.
+  minutes-long discharge. Defaults: Li-ion 95 %, NiCd 70 %; VRLA when
+  sizing 28 % at 5 min, 42 % at 10 min, 52 % at 15 min, 65 % at 30 min (from published
+  constant-power tables to 1.75 V/cell), and 55 % in runtime mode.
   Best value: adjust it until the calculated runtime matches the datasheet
   runtime / constant-power table at the same load.
 

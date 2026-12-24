@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .core import cable, cooling, earthing, electrical, misc
+from .core import cable, cooling, earthing, electrical, misc, planning
 from .core.report import Result
 from .core.tables import K_FACTORS
 
@@ -20,7 +20,7 @@ class Field:
     label: str
     default: Any
     unit: str = ""
-    kind: str = "float"          # float | int | choice | optfloat | bool
+    kind: str = "float"          # float | int | choice | optfloat | bool | racktypes
     choices: list[str] | None = None
     nec: Any = None              # default when the NEC standard is selected
     help: str = ""
@@ -59,10 +59,12 @@ CALCS: list[CalcSpec] = [
              electrical.power_basics),
 
     CalcSpec("load", "IT Load & PUE",
-             "Rack count × density → design IT load, facility load, PUE, area, rack PDUs, "
+             "Rack count × density → design IT load, total load, PUE, area, rack PDUs, "
              "annual energy, cost and CO₂.",
              [F("racks", "Number of racks", 100, kind="int"),
+              F("rows", "Number of rack rows (blank = auto)", None, kind="optfloat"),
               F("kw_per_rack", "Design load per rack", 8.0, "kW"),
+              F("rack_types", "Racks with different kW", "", kind="racktypes"),
               F("diversity", "Diversity factor", 0.9, help="0.8-1.0 typical"),
               F("growth_pct", "Growth margin", 20.0, "%"),
               F("pue", "Target PUE", 1.4),
@@ -78,6 +80,7 @@ CALCS: list[CalcSpec] = [
               F("end_aisle_mm", "End-of-row aisle", 1200.0, "mm", nec=1220.0),
               F("perimeter_mm", "Clearance to walls", 1000.0, "mm", nec=1220.0),
               F("support_pct", "Support equipment space", 20.0, "% of rows"),
+              F("whitespace_pct", "White space share of the building", 50.0, "%"),
               F("rack_weight_kg", "Loaded rack weight", 1000.0, "kg"),
               F("area_per_rack", "Area per rack incl. aisles (fixed method)", 2.5, "m²"),
               F("tariff", "Energy tariff", 0.12, "per kWh"),
@@ -92,6 +95,12 @@ CALCS: list[CalcSpec] = [
     CalcSpec("ups", "UPS",
              "UPS capacity, modules and redundancy, loading, losses and input current.",
              [F("load_kw", "Critical IT load", 864.0, "kW"),
+              F("scope", "Loads on UPS & battery", electrical.SCOPE_LIGHT, kind="choice", choices=electrical.UPS_SCOPES),
+              F("lighting_kw", "Lighting", 1.98, "kW"),
+              F("mech_ups_pct", "Cooling fans & pumps on UPS", 5.3, "% of IT"),
+              F("cooling_kw", "Complete cooling plant", 0.0, "kW"),
+              F("liquid_kw", "Liquid-cooling load", 0.0, "kW"),
+              F("other_kw", "Lighting and other loads", 0.0, "kW"),
               F("load_pf", "Load power factor", 0.95),
               F("ups_pf", "UPS rated output PF (kW/kVA)", 1.0),
               F("max_loading_pct", "Max design loading", 80.0, "%"),
@@ -103,8 +112,8 @@ CALCS: list[CalcSpec] = [
               F("recharge_pct", "Battery charger power", 10.0, "% of rating"),
               F("output_voltage", "Output voltage (L-L)", 400.0, "V", nec=480.0),
               F("input_tol_pct", "Input voltage tolerance (low line)", 10.0, "%"),
-              F("battery_basis", "Battery sized for", "UPS rating (N modules)", kind="choice",
-                choices=["UPS rating (N modules)", "Design load"])],
+              F("battery_basis", "Battery sized for", "Design load", kind="choice",
+                choices=["Design load", "UPS rating (N modules)"])],
              electrical.ups_sizing),
 
     CalcSpec("battery", "Battery",
@@ -130,7 +139,9 @@ CALCS: list[CalcSpec] = [
               F("eodv_cell", "End-of-discharge voltage (blank = auto)", None, "V/cell", kind="optfloat"),
               F("dc_min_v", "UPS DC window minimum (optional)", None, "V", kind="optfloat"),
               F("dc_max_v", "UPS DC window maximum (optional)", None, "V", kind="optfloat"),
-              F("boost_charge", "Charger can boost (ventilation)", True, kind="bool")],
+              F("boost_charge", "Charger can boost (ventilation)", True, kind="bool"),
+              F("systems", "UPS systems, each with a battery", 1, kind="int"),
+              F("max_c_rate", "Max discharge rate (blank = no limit)", None, "C", kind="optfloat")],
              electrical.battery_sizing),
 
     CalcSpec("cooling", "Heat & Cooling",
@@ -144,12 +155,19 @@ CALCS: list[CalcSpec] = [
               F("envelope_kw", "Envelope / solar / fresh air", 10.0, "kW"),
               F("margin_pct", "Safety margin", 10.0, "%"),
               F("supply_dt_c", "Air ΔT across IT", 12.0, "K"),
-              F("unit_kw", "CRAH unit net sensible capacity", 150.0, "kW"),
-              F("redundant_units", "Redundant units (N+x)", 1, kind="int"),
+              F("unit_type", "Room cooling type (chilled water or DX)", cooling.UNIT_TYPES[0], kind="choice", choices=cooling.UNIT_TYPES),
+              F("unit_kw", "Cooling unit net sensible capacity", 150.0, "kW"),
+              F("redundancy", "Redundancy scheme", "N+x", kind="choice", choices=["N+x", "2N"]),
+              F("redundant_units", "Redundant units x (N+x only)", 1, kind="int"),
               F("chw_dt_c", "Chilled-water ΔT", 6.0, "K"),
-              F("cop", "Whole-plant COP (incl. fans, pumps)", 4.0),
+              F("cop", "Whole-plant COP (incl. fans, pumps)", 2.65),
               F("racks", "Racks", 100, kind="int"),
-              F("altitude_m", "Site altitude", 0.0, "m")],
+              F("altitude_m", "Site altitude", 0.0, "m"),
+              F("unit_airflow_m3h", "Max airflow per unit (blank = not checked)", None, "m³/h", kind="optfloat"),
+              F("ups_mech_kw", "Fans & pumps fed by the UPS", 0.0, "kW"),
+              F("cold_aisle_m2", "Cold-aisle floor area (0 = unknown)", 0.0, "m²"),
+              F("buffer_min", "Chilled-water buffer time", 10.0, "min"),
+              F("liquid_kw", "IT heat taken by liquid cooling", 0.0, "kW")],
              cooling.heat_load),
 
     CalcSpec("psychro", "RH / Dew Point",
@@ -189,6 +207,8 @@ CALCS: list[CalcSpec] = [
               F("mech_pf", "Mechanical PF", 0.85),
               F("other_kw", "Other loads (lighting, BMS, aux.)", 40.0, "kW"),
               F("other_pf", "Other PF", 0.9),
+              F("liquid_kw", "Liquid-cooling load", 0.0, "kW"),
+              F("ups_other_kw", "Other & liquid loads already on UPS", 0.0, "kW"),
               F("largest_motor_kw", "Largest motor", 55.0, "kW"),
               F("motor_start", "Motor starting", "VFD (1.2×)", kind="choice", choices=list(electrical.MOTOR_START)),
               F("transient_capability", "Genset transient capability (× rating)", 1.5),
@@ -197,8 +217,11 @@ CALCS: list[CalcSpec] = [
               F("ambient_c", "Max ambient", 40.0, "°C"),
               F("alt_derate_pct_per_100m", "Altitude derate per 100 m > 1000 m", 1.0, "%"),
               F("temp_derate_pct_per_c", "Temperature derate per °C > 40 °C", 0.5, "%"),
-              F("units_redundant", "Redundant gensets (N+x)", 1, kind="int"),
+              F("redundancy", "Redundancy scheme", "N+x", kind="choice", choices=["N+x", "2N"]),
+              F("units_redundant", "Redundant gensets x (N+x only)", 1, kind="int"),
+              F("side_lost_kva", "UPS input lost with one side (2N only)", 0.0, "kVA"),
               F("unit_kva", "Genset unit size (0 = auto)", 0.0, "kVA"),
+              F("units_min", "Working gensets, at least (0 = as needed)", 0, kind="int"),
               F("voltage", "Genset voltage", 400.0, "V", nec=480.0),
               F("sfc_l_per_kwh", "Specific fuel consumption (full load)", 0.25, "L/kWh"),
               F("runtime_h", "Required fuel autonomy (NFPA 110 class)", 48.0, "h"),
@@ -210,9 +233,12 @@ CALCS: list[CalcSpec] = [
 
     CalcSpec("transformer", "Transformer & Isc",
              "Transformer kVA, full-load currents, LV short-circuit level, peak fault current.",
-             [F("load_kva", "Facility load", 1400.0, "kVA"),
+             [F("load_kva", "Total load", 1400.0, "kVA"),
               F("growth_pct", "Growth margin", 10.0, "%"),
               F("max_loading_pct", "Max loading", 80.0, "%"),
+              F("redundancy", "Redundancy", "N", kind="choice", choices=["N", "N+1", "2N"]),
+              F("unit_kva", "Transformer unit size (0 = auto)", 0.0, "kVA"),
+              F("lv_bus", "LV bus with several transformers", electrical.LV_BUS[0], kind="choice", choices=electrical.LV_BUS),
               F("primary_kv", "Primary voltage", 11.0, "kV", nec=13.8),
               F("secondary_v", "Secondary voltage", 400.0, "V", nec=480.0),
               F("z_pct", "Impedance Uk", 6.0, "%", nec=5.75),
@@ -246,7 +272,9 @@ CALCS: list[CalcSpec] = [
                 choices=cable.NEC_RACEWAYS),
               F("neutral_loaded", "Neutral carries harmonics (NEC CCC)", False, kind="bool"),
               F("terminal_c", "Termination rating (NEC)", "Auto (NEC 110.14(C))", kind="choice",
-                choices=["Auto (NEC 110.14(C))", "60 °C", "75 °C"])],
+                choices=["Auto (NEC 110.14(C))", "60 °C", "75 °C"]),
+              F("feeders", "Separate feeders sharing the load (0 = auto)", 0, kind="int"),
+              F("systems", "Identical systems (2N = 2)", 1, kind="int")],
              cable.cable_sizing),
 
     CalcSpec("earthing", "Earthing",
@@ -298,6 +326,157 @@ CALCS: list[CalcSpec] = [
               F("nozzle_area_m2", "Nozzle coverage (listed)", 50.0, "m²")],
              misc.fire_suppression),
 
+    CalcSpec("liquid", "Liquid Cooling",
+             "Direct-to-chip liquid cooling: heat split, coolant flow, CDUs, pumps, water class and heat rejection.",
+             [F("use", "Liquid cooling is used", False, kind="bool"),
+              F("it_kw", "Design IT load", 864.0, "kW"),
+              F("racks", "Racks", 100, kind="int"),
+              F("it_share_pct", "IT load in liquid-cooled racks", 100.0, "%"),
+              F("capture_pct", "Heat taken by the liquid", 75.0, "%"),
+              F("coolant", "Coolant", 'PG25 (25 % propylene glycol)', kind="choice", choices=list(planning.COOLANTS)),
+              F("dt_k", "Coolant temperature rise", 10.0, "K"),
+              F("cdu_kw", "CDU rating", 500.0, "kW"),
+              F("redundancy", "CDU redundancy", 'N+1', kind="choice", choices=planning.SCHEMES),
+              F("approach_k", "CDU approach", 4.0, "K"),
+              F("head_kpa", "Rack-loop pressure drop", 200.0, "kPa"),
+              F("pump_eff_pct", "Pump efficiency", 60.0, "%"),
+              F("fws_c", "Facility water supply", 40.0, "°C"),
+              F("ambient_c", "Maximum outdoor temperature", 40.0, "°C"),
+              F("dry_approach_k", "Dry-cooler approach", 6.0, "K")],
+             planning.liquid_cooling),
+
+    CalcSpec("genstep", "Generator Load Steps",
+             "Voltage dip and engine load for each step when the generators take over the load (ISO 8528-5).",
+             [F("unit_kva", "Genset rating", 1000.0, "kVA"),
+              F("sets", "Sets running in parallel", 2, kind="int"),
+              F("xd_pct", "Transient reactance X'd", 20.0, "%"),
+              F("max_step_pct", "Largest engine load step", 50.0, "% of kW"),
+              F("iso_class", "Performance class", 'G3', kind="choice", choices=list(planning.ISO_8528_5)),
+              F("ups_kva", "UPS input", 1004.0, "kVA"),
+              F("ups_pf", "UPS input PF", 0.99),
+              F("ups_steps", "UPS steps (walk-in)", 4, kind="int"),
+              F("mech_kw", "Cooling plant", 250.0, "kW"),
+              F("mech_pf", "Cooling PF", 0.85),
+              F("mech_steps", "Cooling steps", 3, kind="int"),
+              F("mech_start", "Cooling starting method", 'VFD (1.2×)', kind="choice", choices=list(electrical.MOTOR_START)),
+              F("other_kw", "Lighting and other loads", 40.0, "kW"),
+              F("other_pf", "Other PF", 0.9)],
+             planning.generator_steps),
+
+    CalcSpec("energy", "Yearly PUE & Water",
+             "PUE over a real weather year, free-cooling hours, water use (WUE), energy cost and CO₂, for five cooling systems.",
+             [F("location", "City", 'Frankfurt', kind="choice", choices=planning.LOCATIONS, nec="Washington DC (Ashburn)"),
+              F("hot_month_c", "Hottest month, mean (own values)", 25.0, "°C"),
+              F("cold_month_c", "Coldest month, mean (own values)", 2.0, "°C"),
+              F("rh_pct", "Mean relative humidity (own values)", 60.0, "%"),
+              F("system", "Cooling system", 'Air-cooled chiller', kind="choice", choices=planning.SYSTEMS),
+              F("supply_c", "Chilled-water supply", 15.0, "°C"),
+              F("chw_dt_c", "Chilled-water ΔT", 6.0, "K"),
+              F("approach_k", "Free-cooling approach", 8.0, "K"),
+              F("cop", "Plant COP at design temperature", 2.65),
+              F("ambient_c", "Design outdoor temperature", 40.0, "°C"),
+              F("cop_wc", "Water-cooled chiller COP", 6.0),
+              F("coc", "Tower cycles of concentration", 5.0),
+              F("it_kw", "Design IT load", 864.0, "kW"),
+              F("avg_util_pct", "Average IT load", 60.0, "% of design"),
+              F("ups_eff_pct", "UPS efficiency", 96.0, "%"),
+              F("ups_extra_kw", "Cooling & other loads on UPS", 0.0, "kW"),
+              F("dist_loss_pct", "Distribution losses", 2.0, "% of IT"),
+              F("tx_loss_pct", "Transformer losses", 1.0, "%"),
+              F("other_kw", "Lighting and other loads", 10.0, "kW"),
+              F("liquid_kw", "Heat taken by liquid cooling", 0.0, "kW"),
+              F("liquid_pump_kw", "Liquid-cooling pumps", 0.0, "kW"),
+              F("fws_c", "Liquid: facility water supply", 40.0, "°C"),
+              F("liquid_dt_k", "Liquid: temperature rise", 10.0, "K"),
+              F("dry_approach_k", "Liquid: dry-cooler approach", 6.0, "K"),
+              F("tariff", "Electricity price", 0.12, "per kWh"),
+              F("co2_factor", "Grid emission factor", 0.4, "kg/kWh"),
+              F("water_price", "Water price", 0.0, "per m³"),
+              F("target_pue", "Target PUE (0 = none)", 1.4)],
+             planning.annual_energy),
+
+    CalcSpec("uptime", "Uptime",
+             "Select a Tier or type the uptime %: get the downtime it allows, the design that reaches it, and what yours lacks.",
+             [F("tier", "Tier", "Tier III", kind="choice", choices=[*planning.TIER_CHOICES, planning.OWN_TARGET]),
+              F("target_pct", "Uptime you need", 99.982, "%"),
+              F("planned_h", "Planned shutdown per year", 0.0, "h"),
+              F("ups_systems", "UPS systems (2N = 2)", 1, kind="int"),
+              F("ups_n", "UPS modules needed per system", 5, kind="int"),
+              F("ups_total", "UPS modules installed per system", 6, kind="int"),
+              F("gen_n", "Generators needed (per side)", 2, kind="int"),
+              F("gen_total", "Generators installed (all)", 3, kind="int"),
+              F("gen_sides", "Generator sides (2N = 2)", 1, kind="int"),
+              F("tx_n", "Transformers needed (per side)", 1, kind="int"),
+              F("tx_total", "Transformers installed (all)", 1, kind="int"),
+              F("tx_sides", "Transformer sides (2N = 2)", 1, kind="int"),
+              F("cool_n", "Cooling units needed (per system)", 7, kind="int"),
+              F("cool_total", "Cooling units installed (all)", 8, kind="int"),
+              F("cool_systems", "Cooling systems (2N = 2)", 1, kind="int"),
+              F("ch_n", "Chillers needed per system (0 = DX)", 2, kind="int"),
+              F("ch_total", "Chillers installed (all)", 3, kind="int"),
+              F("utility_mtbf", "Utility MTBF", 4478.5, "h"),
+              F("utility_mttr", "Utility MTTR", 1.32, "h"),
+              F("gen_mtbf", "Generator MTBF", 70932.0, "h"),
+              F("gen_mttr", "Generator MTTR", 18.28, "h"),
+              F("start_fail_pct", "Generator start failures", 0.5, "% per start"),
+              F("tx_mtbf", "Transformer MTBF", 1679476.0, "h"),
+              F("tx_mttr", "Transformer MTTR", 82.74, "h"),
+              F("ats_mtbf", "Transfer switch MTBF", 171197.6, "h"),
+              F("ats_mttr", "Transfer switch MTTR", 4.1, "h"),
+              F("dp_mtbf", "Distribution panel MTBF", 1079291.0, "h"),
+              F("dp_mttr", "Distribution panel MTTR", 27.56, "h"),
+              F("ups_mtbf", "UPS module MTBF", 9499764.0, "h"),
+              F("ups_mttr", "UPS module MTTR", 15.7, "h"),
+              F("cool_mtbf", "Cooling unit MTBF", 796075.0, "h"),
+              F("cool_mttr", "Cooling unit MTTR", 2.36, "h"),
+              F("chiller_mtbf", "Chiller MTBF", 74110.0, "h"),
+              F("chiller_mttr", "Chiller MTTR", 12.62, "h"),
+              F("beta_pct", "Common-cause share", 5.0, "%"),
+              F("batt_fail_pct", "Battery fails when needed", 1.0, "% per outage"),
+              F("recovery_h", "Time to restart the IT load", 1.0, "h")],
+             planning.uptime),
+
+    CalcSpec("cost", "Cost over the Years",
+             "Purchase, energy, maintenance and battery cost as present value, for N, N+1 and 2N. Enter your own unit prices.",
+             [F("years", "Period", 10, kind="int"),
+              F("discount_pct", "Discount rate", 6.0, "%"),
+              F("escalation_pct", "Yearly cost increase", 2.0, "%"),
+              F("energy_cost", "Electricity and water, first year", 850000.0, "per year"),
+              F("maint_pct", "Maintenance", 3.0, "% per year"),
+              F("battery_life", "Battery life", 8, kind="int"),
+              F("install_pct", "Installation and engineering", 0.0, "% of equip."),
+              F("price_ups", "UPS", 0.0, "per kVA"),
+              F("price_battery", "Batteries", 0.0, "per kWh"),
+              F("price_gen", "Generators", 0.0, "per kVA"),
+              F("price_tx", "Transformers", 0.0, "per kVA"),
+              F("price_cool", "Cooling units", 0.0, "per kW"),
+              F("price_chiller", "Chillers", 0.0, "per kW"),
+              F("price_liquid", "Liquid cooling", 0.0, "per kW"),
+              F("price_rack", "Rack with PDUs", 0.0, "each"),
+              F("price_building", "Building", 0.0, "per m²"),
+              F("price_other", "Other, lump sum", 0.0),
+              F("ups_systems", "UPS systems (2N = 2)", 1, kind="int"),
+              F("ups_n", "UPS modules needed per system", 5, kind="int"),
+              F("ups_total", "UPS modules installed per system", 6, kind="int"),
+              F("ups_kva", "UPS module rating", 250.0, "kVA"),
+              F("battery_kwh", "Battery energy per system", 384.0, "kWh"),
+              F("gen_n", "Generators needed", 2, kind="int"),
+              F("gen_total", "Generators installed", 3, kind="int"),
+              F("gen_kva", "Generator rating", 1000.0, "kVA"),
+              F("tx_n", "Transformers needed", 1, kind="int"),
+              F("tx_total", "Transformers installed", 1, kind="int"),
+              F("tx_kva", "Transformer rating", 2000.0, "kVA"),
+              F("cool_n", "Cooling units needed", 7, kind="int"),
+              F("cool_total", "Cooling units installed", 8, kind="int"),
+              F("cool_kw", "Cooling unit rating", 150.0, "kW"),
+              F("ch_n", "Chillers needed", 2, kind="int"),
+              F("ch_total", "Chillers installed", 3, kind="int"),
+              F("ch_kw", "Chiller duty each", 550.0, "kW"),
+              F("liquid_kw", "Liquid cooling", 0.0, "kW"),
+              F("racks", "Racks", 100, kind="int"),
+              F("building_m2", "Gross building area", 480.0, "m²")],
+             planning.lifetime_cost),
+
     CalcSpec("convert", "Unit Converter",
              "kW ↔ kVA ↔ kVAR ↔ A, BTU/h ↔ TR, energy and diesel, air and water flow with "
              "cooling capacity, temperature and ΔT, rack U, floor loading, cable sizes, "
@@ -316,21 +495,104 @@ BY_ID = {c.id: c for c in CALCS}
 
 # (source calc, output key) -> [(target calc, field key)]
 LINKS: dict[tuple[str, str], list[tuple[str, str]]] = {
-    ("load", "it_kw"): [("ups", "load_kw"), ("cooling", "it_kw")],
+    ("load", "it_kw"): [("ups", "load_kw"), ("cooling", "it_kw"), ("liquid", "it_kw"), ("energy", "it_kw")],
+    ("load", "building_m2"): [("cost", "building_m2")],
+    ("load", "avg_util_pct"): [("energy", "avg_util_pct")],
+    ("load", "tariff"): [("energy", "tariff")],
+    ("load", "co2_factor"): [("energy", "co2_factor")],
+    ("load", "pue"): [("energy", "target_pue")],
+    ("liquid", "liquid_kw"): [("cooling", "liquid_kw"), ("energy", "liquid_kw"), ("cost", "liquid_kw")],
+    ("liquid", "liquid_elec_kw"): [("generator", "liquid_kw"), ("ups", "liquid_kw")],
+    ("liquid", "liquid_pump_kw"): [("energy", "liquid_pump_kw")],
+    ("liquid", "fws_c"): [("energy", "fws_c")],
+    ("liquid", "dt_k"): [("energy", "liquid_dt_k")],
+    ("liquid", "dry_approach_k"): [("energy", "dry_approach_k")],
+    ("ups", "n"): [("uptime", "ups_n"), ("cost", "ups_n")],
+    ("ups", "per_system"): [("uptime", "ups_total"), ("cost", "ups_total")],
+    ("ups", "module_kva"): [("cost", "ups_kva")],
+    ("ups", "eff_pct"): [("energy", "ups_eff_pct")],
+    ("battery", "battery_kwh_installed"): [("cost", "battery_kwh")],
+    ("cooling", "n"): [("uptime", "cool_n"), ("cost", "cool_n")],
+    ("cooling", "cool_units"): [("uptime", "cool_total"), ("cost", "cool_total")],
+    ("cooling", "sides"): [("uptime", "cool_systems")],
+    ("cooling", "ch_n"): [("uptime", "ch_n"), ("cost", "ch_n")],
+    ("cooling", "ch_total"): [("uptime", "ch_total"), ("cost", "ch_total")],
+    ("cooling", "ch_kw"): [("cost", "ch_kw")],
+    ("cooling", "unit_kw"): [("cost", "cool_kw")],
+    ("cooling", "cop"): [("energy", "cop")],
+    ("cooling", "chw_dt_c"): [("energy", "chw_dt_c")],
+    ("cooling", "dist_loss_pct"): [("energy", "dist_loss_pct")],
+    ("generator", "n"): [("genstep", "sets"), ("uptime", "gen_n"), ("cost", "gen_n")],
+    ("generator", "gen_units"): [("uptime", "gen_total"), ("cost", "gen_total")],
+    ("generator", "sides"): [("uptime", "gen_sides")],
+    ("generator", "gen_unit_kva"): [("genstep", "unit_kva"), ("cost", "gen_kva")],
+    ("generator", "n_ups_kva"): [("genstep", "ups_kva")],
+    ("generator", "all_mech_kw"): [("genstep", "mech_kw")],
+    ("generator", "all_other_kw"): [("genstep", "other_kw")],
+    ("transformer", "tx_count"): [("uptime", "tx_n"), ("cost", "tx_n")],
+    ("transformer", "tx_installed"): [("uptime", "tx_total"), ("cost", "tx_total")],
+    ("transformer", "sides"): [("uptime", "tx_sides")],
+    ("transformer", "tx_kva"): [("cost", "tx_kva")],
+    ("energy", "energy_cost"): [("cost", "energy_cost")],
     ("load", "area_m2"): [("cooling", "area_m2"), ("lighting", "area_m2")],
-    ("load", "racks"): [("cooling", "racks"), ("earthing", "racks")],
+    ("load", "racks"): [("cooling", "racks"), ("earthing", "racks"), ("liquid", "racks"), ("cost", "racks")],
+    ("load", "ws_len_m"): [("fire", "room_l"), ("earthing", "ws_len_m")],
+    ("load", "ws_wid_m"): [("fire", "room_w"), ("earthing", "ws_wid_m")],
+    ("ups", "ups_systems"): [("battery", "systems"), ("cable", "systems"), ("uptime", "ups_systems"), ("cost", "ups_systems")],
     ("ups", "battery_load_kw"): [("battery", "load_kw")],
     ("ups", "ups_losses_kw"): [("cooling", "ups_loss_kw")],
     ("ups", "ups_input_kva"): [("generator", "ups_input_kva")],
+    ("ups", "ups_side_lost_kva"): [("generator", "side_lost_kva")],
     ("ups", "ups_feeder_kw"): [("cable", "load_kw")],
-    ("cooling", "cooling_elec_kw"): [("generator", "mech_kw")],
+    ("ups", "ups_mech_kw"): [("cooling", "ups_mech_kw")],
+    ("ups", "ups_other_kw"): [("generator", "ups_other_kw")],
+    ("ups", "ups_extra_kw"): [("energy", "ups_extra_kw")],
+    # back to the UPS from later tabs (see UPS_LOOP)
+    ("lighting", "lighting_kw"): [("ups", "lighting_kw")],
+    ("cooling", "cooling_elec_kw"): [("ups", "cooling_kw")],
+    ("generator", "other_in_kw"): [("ups", "other_kw")],
+    ("load", "cold_aisle_m2"): [("cooling", "cold_aisle_m2")],
+    ("cooling", "cooling_gen_kw"): [("generator", "mech_kw")],
     ("generator", "facility_kva"): [("transformer", "load_kva")],
     ("transformer", "isc_ka"): [("cable", "fault_ka"), ("earthing", "fault_ka")],
 }
 
 # Order used by "Run full design chain"
-CHAIN = ["load", "ups", "battery", "cooling", "lighting", "generator", "transformer",
-         "cable", "earthing", "fire", "psychro"]
+CHAIN = ["load", "ups", "battery", "liquid", "cooling", "lighting", "generator", "transformer",
+         "cable", "earthing", "fire", "psychro", "genstep", "energy", "uptime", "cost"]
+
+# UPS inputs that come from later tabs. With all loads on the UPS its losses heat the room, which changes the
+# cooling load, which changes the UPS load: repeat the chain until these stop changing (3-4 rounds).
+UPS_LOOP = ("lighting_kw", "cooling_kw", "liquid_kw", "other_kw")
+# load inputs of the UPS tab that each choice uses
+SCOPE_INPUTS = {electrical.SCOPE_IT: (), electrical.SCOPE_LIGHT: ("lighting_kw",), electrical.SCOPE_FANS: ("mech_ups_pct",),
+                electrical.SCOPE_ALL: ("cooling_kw", "liquid_kw", "other_kw")}
+LOOP_SCOPES = {s for s, keys in SCOPE_INPUTS.items() if set(keys) & set(UPS_LOOP)}
+MAX_ROUNDS = 10
+
+# Inputs a wizard design leaves alone: the user's own prices, money terms, target and failure data.
+USER_KEPT = {(c.id, f.key) for c in CALCS for f in c.fields
+             if f.key.startswith("price_") and c.id == "cost"
+             or c.id == "cost" and f.key in ("years", "discount_pct", "escalation_pct", "maint_pct", "battery_life", "install_pct")
+             or c.id == "uptime" and f.key in ("tier", "target_pct", "planned_h", "beta_pct", "batt_fail_pct", "recovery_h", "start_fail_pct")
+             or c.id == "uptime" and f.key.endswith(("_mtbf", "_mttr")) and not f.key.startswith("cool_")  # DX sets these
+             or c.id == "energy" and f.key == "water_price"}
+
+
+LINKED = {t for targets in LINKS.values() for t in targets}  # inputs filled in by another tab
+
+# Inputs that depend on the project, so the example value is not good enough. All other inputs hold a usual value.
+REQUIRED: dict[str, tuple[str, ...]] = {
+    "load": ("racks", "kw_per_rack"), "ups": ("redundancy",), "battery": ("autonomy_min",),
+    "cooling": ("redundancy", "altitude_m"), "generator": ("altitude_m", "ambient_c", "redundancy", "runtime_h"),
+    "transformer": ("redundancy", "primary_kv", "source_mva"), "cable": ("length_m", "ambient_c"),
+    "earthing": ("soil_rho", "bldg_len_m", "bldg_wid_m"), "fire": ("agent", "room_h"),
+    "energy": ("location",), "uptime": ("tier",)}
+
+
+def link_round(value: float) -> float:
+    """Rounding of a linked value: two decimals, four below 1 (prices per kWh, kg CO₂ per kWh)."""
+    return round(value, 2 if abs(value) >= 1 else 4)
 
 
 def default_values(spec: CalcSpec, std: str = "IEC") -> dict:

@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import csv
 import datetime as _dt
+import re
 import tkinter as tk
 import tkinter.font as tkfont
 import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from .. import __version__
-from ..calculators import BY_ID, CALCS, CHAIN, LINKS, CalcSpec, Field
+from .. import __version__, hints
+from ..calculators import BY_ID, CALCS, CHAIN, LINKED, LINKS, LOOP_SCOPES, MAX_ROUNDS, REQUIRED, SCOPE_INPUTS, UPS_LOOP, USER_KEPT, CalcSpec, Field, link_round
 from ..core.misc import UNIT_GROUPS
+from ..core.cooling import DX_ROW, dx_cop, plant_cop
+from ..core.planning import AIR, DX, DX_RELIABILITY, OWN_TARGET, TIER_CHOICES
 from ..core.report import HTML_HEAD, Result, fmt
 from ..formulas import REFERENCE
 from ..help import GLOSSARY, explain
-from .parts_ui import PartLookup, tip
+from .parts_ui import PartLookup, escape, tip, toggle_full_screen
+from .rack_types import RackTypes
 
 FONTS: dict[str, tkfont.Font] = {}
 
@@ -25,7 +29,7 @@ C = {
     "bg": "#f3f5f8", "panel": "#ffffff", "border": "#d9dee5", "header": "#0f2a4a",
     "header_fg": "#ffffff", "header_muted": "#a9bbd1", "accent": "#1f5fbf",
     "accent_dark": "#174a96", "text": "#1f2933", "muted": "#5f6b7a", "readonly": "#eef1f5",
-    "ok": "#2e7d32", "ok_bg": "#e8f5e9", "warn": "#b45309", "warn_bg": "#fff4e5",
+    "ok": "#2e7d32", "ok_bg": "#e8f5e9", "warn": "#b45309", "warn_bg": "#fff4e5", "err_bg": "#fdecea", "mark": "#f0a040", "need": "#ffd9a8", "open": "#fff6bf",
     "err": "#b71c1c",
 }
 
@@ -74,23 +78,36 @@ class ScrollFrame(ttk.Frame):
         self._win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self._win, width=e.width))
         self.canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")  # before the canvas, so a narrow panel cannot push it out
         self.canvas.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
-        for w in (self.canvas, self.inner):
-            w.bind("<Enter>", self._bind_wheel)
-            w.bind("<Leave>", self._unbind_wheel)
+        for seq in WHEEL:
+            self.bind_all(seq, _wheel)
 
-    def _bind_wheel(self, _e=None):
-        self.canvas.bind_all("<MouseWheel>", self._on_wheel)
-        self.canvas.bind_all("<Button-4>", lambda e: self.canvas.yview_scroll(-2, "units"))
-        self.canvas.bind_all("<Button-5>", lambda e: self.canvas.yview_scroll(2, "units"))
 
-    def _unbind_wheel(self, _e=None):
-        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self.canvas.unbind_all(seq)
+WHEEL = ("<MouseWheel>", "<Button-4>", "<Button-5>")
 
-    def _on_wheel(self, e):
-        self.canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")
+
+def _wheel(e) -> None:
+    """Scroll the ScrollFrame under the pointer, whatever widget is there."""
+    w = e.widget
+    if isinstance(w, str) or w.winfo_class() in ("Text", "Treeview", "Listbox"):  # these scroll themselves
+        return
+    while w is not None and not isinstance(w, ScrollFrame):
+        w = w.master
+    if w is None or w.canvas.yview() == (0.0, 1.0):
+        return
+    up = e.num == 4 or (e.num != 5 and e.delta > 0)
+    steps = max(1, abs(int(e.delta / 120))) if e.num not in (4, 5) else 2
+    w.canvas.yview_scroll(-steps if up else steps, "units")
+
+
+def wheel_scrolls_form(w: tk.Misc) -> None:
+    """On a combobox the wheel scrolls the form instead of changing the value."""
+    def handler(e):
+        _wheel(e)
+        return "break"
+    for seq in WHEEL:
+        w.bind(seq, handler)
 
 
 def make_output(master) -> tk.Text:
@@ -116,7 +133,8 @@ def make_output(master) -> tk.Text:
 SHORT = {"power": "Power", "load": "IT Load", "ups": "UPS", "battery": "Battery",
          "cooling": "Cooling", "psychro": "RH/Dew pt", "lighting": "Lighting",
          "generator": "Generator", "transformer": "Transformer", "cable": "Cable",
-         "earthing": "Earthing", "fire": "Fire", "convert": "Units"}
+         "earthing": "Earthing", "fire": "Fire", "convert": "Units",
+         "liquid": "Liquid", "genstep": "Gen steps", "energy": "PUE/Water", "uptime": "Uptime", "cost": "Cost"}
 
 
 # Input groups: first field key of each group → heading shown above it
@@ -130,24 +148,33 @@ GROUPS = {
             "input_voltage": "Electrical", "battery_basis": "Battery"},
     "battery": {"mode": "Calculation", "load_kw": "Load & back-up time", "chemistry": "Battery",
                 "blocks_per_string": "Installed battery (autonomy mode)",
-                "eodv_cell": "UPS DC limits & room"},
-    "cooling": {"it_kw": "Heat sources", "margin_pct": "Air side", "unit_kw": "Cooling units",
-                "chw_dt_c": "Plant", "racks": "Site"},
+                "eodv_cell": "UPS DC limits & room", "systems": "Systems & rate limit"},
+    "cooling": {"it_kw": "Heat sources", "margin_pct": "Air side", "unit_type": "Cooling units",
+                "chw_dt_c": "Plant", "racks": "Site",
+                "unit_airflow_m3h": "Unit limits & continuity"},
     "psychro": {"mode": "Calculation", "dry_bulb_c": "Air condition", "altitude_m": "Site",
                 "ashrae_class": "ASHRAE check"},
     "lighting": {"area_m2": "Room", "lumens_per_fixture": "Luminaire"},
     "generator": {"ups_input_kva": "Loads", "largest_motor_kw": "Motor starting",
-                  "margin_pct": "Margin & site derating", "units_redundant": "Gensets",
+                  "margin_pct": "Margin & site derating", "redundancy": "Gensets",
                   "sfc_l_per_kwh": "Fuel"},
     "transformer": {"load_kva": "Load", "primary_kv": "Transformer",
                     "source_mva": "Short circuit"},
     "cable": {"load_kw": "Circuit", "method": "Installation", "max_vd_pct": "Limits",
-              "fault_ka": "Short circuit", "continuous": "NEC options"},
+              "fault_ka": "Short circuit", "continuous": "NEC options",
+              "feeders": "Number of feeders"},
     "earthing": {"soil_rho": "Soil & target", "rod_len_m": "Earth rods",
                  "bldg_len_m": "Building & ring", "fault_ka": "Fault & conductors",
                  "ws_len_m": "White space bonding", "tray_len_m": "Other bonding"},
     "fire": {"agent": "Agent", "room_l": "Protected room", "design_conc": "Design",
              "per_cylinder": "Equipment"},
+    "liquid": {"use": "Load", "coolant": "Rack loop", "cdu_kw": "CDU", "fws_c": "Facility water"},
+    "genstep": {"unit_kva": "Generators", "ups_kva": "Loads, in connection order"},
+    "energy": {"location": "Climate", "system": "Cooling system", "it_kw": "Loads", "liquid_kw": "Liquid cooling",
+               "tariff": "Prices & target"},
+    "uptime": {"tier": "Tier or uptime %", "ups_systems": "Installed equipment", "utility_mtbf": "Failure data",
+               "beta_pct": "Assumptions"},
+    "cost": {"years": "Money", "price_ups": "Your unit prices", "ups_systems": "Equipment"},
     "convert": {"value": "Convert", "voltage": "Electrical units", "dt_k": "Flow units"},
 }
 
@@ -285,7 +312,9 @@ class CalcTab(ttk.Frame):
         self.spec, self.app = spec, app
         self.vars: dict[str, tk.Variable] = {}
         self.widgets: dict[str, tk.Widget] = {}
+        self.cells: dict[str, ttk.Frame] = {}  # field → frame around its label
         self.result: Result | None = None
+        self.unused: set[str] = set()  # inputs the chosen mode does not use
         self.error: str = ""  # reason the last calculation failed, if it did
 
         paned = ttk.PanedWindow(self, orient="horizontal")
@@ -295,6 +324,16 @@ class CalcTab(ttk.Frame):
         ttk.Label(left, text=spec.title, font=FONTS["title"], foreground=C["text"]).pack(anchor="w")
         ttk.Label(left, text=spec.description, wraplength=410, foreground=C["muted"],
                   font=FONTS["small"]).pack(anchor="w", pady=(2, 8))
+        if spec.id in REQUIRED:
+            key = ttk.Frame(left)
+            key.pack(fill="x", pady=(0, 4))
+            for text, colour in (("*", "err"), (" required for your project    ", "muted"), ("auto", "accent"),
+                                 (" from another tab    others: usual value, change if needed", "muted")):
+                ttk.Label(key, text=text, foreground=C[colour], font=FONTS["small"]).pack(side="left")
+        self.note = tk.Frame(left, background=C["warn_bg"], highlightthickness=1, highlightbackground=C["mark"])  # see show_marks()
+        self.marks: dict[str, str] = {}  # field → "need" (solves the remark) or "open" (example value, to confirm)
+        self.shared = ttk.Frame(left)  # settings of another tab repeated here, see share()
+        self.shared.pack(fill="x")
         sf = ScrollFrame(left)
         sf.pack(fill="both", expand=True)
         form = sf.inner
@@ -310,6 +349,7 @@ class CalcTab(ttk.Frame):
                 row += 2
             self._add_field(form, row, f)
             row += 1
+        self.scroll = sf
 
         if spec.id in self.DATASHEET_KINDS:
             self._datasheet_bar(left, self.DATASHEET_KINDS[spec.id])
@@ -343,6 +383,17 @@ class CalcTab(ttk.Frame):
             self.vars[self.MODE_KEY.get(spec.id, "mode")].trace_add(
                 "write", lambda *_: self._mode_changed())
             self._mode_changed()
+        if spec.id == "load":
+            self.vars["rows"].trace_add("write", lambda *_: self._mode_changed())
+        if spec.id == "battery":
+            self._chemistry = self.vars["chemistry"].get()
+            self.vars["chemistry"].trace_add("write", lambda *_: self._chemistry_changed())
+        if spec.id == "cooling":
+            self._was_dx = False
+            self.vars["unit_type"].trace_add("write", lambda *_: self._cooling_type_changed())
+        if spec.id == "uptime":
+            self.vars["tier"].trace_add("write", lambda *_: self._tier_changed())
+            self.vars["target_pct"].trace_add("write", lambda *_: self._target_typed())
         # Live calculation: any input change recalculates this tab shortly after typing stops.
         self._live_after: str | None = None
         self._calculating = False
@@ -375,13 +426,97 @@ class CalcTab(ttk.Frame):
         if cur in old_vals and new in typ:
             self.vars[vk].set(typ[new])
 
-    MODE_KEY = {"convert": "unit", "load": "area_method"}  # field that selects the mode, if not "mode"
+    # usual battery per chemistry, the same as in the design wizard: V per battery, DC bus V, Ah, batteries per string, max C
+    BATTERY_KEYS = ("block_v", "dc_bus_v", "block_ah", "blocks_per_string", "max_c_rate")
+    BATTERIES = {"VRLA (lead-acid)": (12.0, 480.0, 200.0, 40, None), "NiCd": (12.0, 480.0, 200.0, 40, None),
+                 "Li-ion LFP": (51.2, 512.0, 100.0, 10, 4.0), "Li-ion NMC": (29.6, 503.2, 67.0, 17, 5.45)}
+
+    def _chemistry_changed(self) -> None:
+        """Another battery type brings its usual voltage and size. Values the user typed stay."""
+        new, old = self.vars["chemistry"].get(), self._chemistry
+        self._chemistry = new
+        if self.app.batch or new == old:
+            return  # a wizard design brings its own values
+        for key, before, after in zip(self.BATTERY_KEYS, self.BATTERIES[old], self.BATTERIES[new]):
+            cur = str(self.vars[key].get()).strip()
+            if (not cur if before is None else self.app._num(cur) == before):
+                self.vars[key].set("" if after is None else after)
+
+    def _cooling_type_changed(self) -> None:
+        """Changing between chilled water and DX also changes the typical COP, the system of the yearly PUE and
+        the failure data. Values the user typed stay."""
+        dx = self.vars["unit_type"].get() == DX_ROW
+        was, self._was_dx = self._was_dx, dx
+        if self.app.batch or dx == was:
+            return  # a wizard design brings its own values
+        energy, uptime = self.app.tabs["energy"], self.app.tabs["uptime"]
+        num = self.app._num
+        t = num(energy.vars["ambient_c"].get())
+        t = 40.0 if t is None else t
+
+        def swap(tab: "CalcTab", key: str, old: float, new: float) -> None:
+            if num(tab.vars[key].get()) == num(old):
+                tab.vars[key].set(new)
+        cops = (dx_cop(t), plant_cop(t))
+        swap(self, "cop", cops[not was], cops[not dx])
+        for key, dx_value in zip(("cool_mtbf", "cool_mttr"), DX_RELIABILITY):
+            pair = (dx_value, next(f.default for f in uptime.spec.fields if f.key == key))
+            swap(uptime, key, pair[not was], pair[not dx])
+        system = energy.vars["system"]
+        if dx or system.get() == DX:
+            system.set(DX if dx else AIR)
+
+    def share(self, src: "CalcTab", *keys: str) -> None:
+        """Repeat inputs of another tab at the top of this one. Both show the same variable, so they cannot differ."""
+        ttk.Label(self.shared, text=f"SAME SETTING AS IN THE {SHORT[src.spec.id].upper()} TAB", font=FONTS["group"],
+                  foreground=C["accent"]).grid(row=0, column=0, columnspan=2, sticky="w", pady=(4, 2))
+        self.shared.columnconfigure(1, weight=1)
+
+        def changed(_e=None) -> None:
+            src.calculate(quiet=True)  # passes its results on to this tab
+            self.calculate(quiet=True)
+        for row, key in enumerate(keys, 1):
+            f, var = next(f for f in src.spec.fields if f.key == key), src.vars[key]
+            lbl = ttk.Label(self.shared, text=f.label)
+            lbl.grid(row=row, column=0, sticky="w", padx=(0, 8), pady=3)
+            if f.kind == "bool":
+                w = ttk.Checkbutton(self.shared, variable=var, command=changed)
+            else:
+                w = ttk.Combobox(self.shared, textvariable=var, values=f.choices, state="readonly", width=30)
+                w.bind("<<ComboboxSelected>>", changed)
+                wheel_scrolls_form(w)
+            w.grid(row=row, column=1, sticky="we", pady=3)
+            for wid in (lbl, w):
+                tip(wid, explain(src.spec.id, key) or f.help)
+
+    def _target(self) -> float | None:
+        try:
+            return float(str(self.vars["target_pct"].get()).replace(",", "").strip().rstrip("%"))
+        except ValueError:
+            return None
+
+    def _tier_changed(self) -> None:
+        """A Tier fills in its uptime."""
+        pct = TIER_CHOICES.get(self.vars["tier"].get())
+        if pct is not None and pct != self._target():
+            self.vars["target_pct"].set(str(pct))
+
+    def _target_typed(self) -> None:
+        """A typed uptime selects the Tier with that value, or "Own value"."""
+        pct = self._target()
+        tier = next((t for t, p in TIER_CHOICES.items() if p == pct), OWN_TARGET)
+        if tier != self.vars["tier"].get():
+            self.vars["tier"].set(tier)
+
+    MODE_KEY = {"convert": "unit", "load": "area_method", "ups": "scope", "cooling": "unit_type"}  # field that selects the mode, if not "mode"
     MODE_INPUTS = {
         "convert": lambda u: (set() if u in UNIT_GROUPS["Electrical power"] else {"voltage", "pf"})
         | (set() if u in UNIT_GROUPS["Air flow"] + UNIT_GROUPS["Water flow"] else {"dt_k"}),
+        "ups": lambda m: {k for keys in SCOPE_INPUTS.values() for k in keys} - set(SCOPE_INPUTS[m]),
+        "cooling": lambda m: {"chw_dt_c", "buffer_min"} if m == DX_ROW else set(),
         "psychro": lambda m: {"rh_pct"} if m.endswith("RH") else {"dew_point_c"},
         "load": lambda m: ({"area_per_rack"} if m.startswith("From") else
-                           {"rack_w_mm", "rack_d_mm", "racks_per_row", "cold_aisle_mm", "hot_aisle_mm",
+                           {"rows", "rack_w_mm", "rack_d_mm", "racks_per_row", "cold_aisle_mm", "hot_aisle_mm",
                             "end_aisle_mm", "perimeter_mm", "support_pct", "rack_weight_kg"}),
         "battery": lambda m: ({"dc_bus_v", "design_margin", "dc_min_v", "dc_max_v"}
                               if m.startswith(("Installed", "Check"))
@@ -390,8 +525,15 @@ class CalcTab(ttk.Frame):
 
     def _mode_changed(self) -> None:
         """Enable the inputs the chosen mode uses; grey out the others."""
+        if len(self.widgets) < len(self.spec.fields):
+            return  # still building the form
         mode = str(self.vars[self.MODE_KEY.get(self.spec.id, "mode")].get())
         unused = self.MODE_INPUTS[self.spec.id](mode)
+        if self.spec.id == "load" and self.widgets["rack_types"].rows:
+            unused = unused | {"racks", "kw_per_rack"}  # total and average of the rack types
+        if self.spec.id == "load" and str(self.vars["rows"].get()).strip():
+            unused = unused | {"racks_per_row"}  # follows from the rows
+        self.unused = unused
         for f in self.spec.fields:
             w = self.widgets[f.key]
             if type(w) is ttk.Entry:
@@ -426,8 +568,20 @@ class CalcTab(ttk.Frame):
             self.bind_all_enter(child)
 
     def _add_field(self, form, row: int, f: Field):
-        lbl = ttk.Label(form, text=f.label)
-        lbl.grid(row=row, column=0, sticky="w", padx=(0, 8), pady=3)
+        if f.kind == "racktypes":
+            self.vars[f.key] = var = tk.StringVar(value=f.default)
+            self.widgets[f.key] = RackTypes(form, var, self.vars["racks"], self.vars["kw_per_rack"],
+                                            lambda _mixed: self._mode_changed(), self.calculate)
+            self.widgets[f.key].grid(row=row, column=0, columnspan=3, sticky="ew", pady=3)
+            return
+        cell = ttk.Frame(form)
+        cell.grid(row=row, column=0, sticky="we", padx=(0, 8), pady=3)
+        lbl = ttk.Label(cell, text=f.label)
+        lbl.pack(side="left")
+        if f.key in REQUIRED.get(self.spec.id, ()):
+            ttk.Label(cell, text=" *", foreground=C["err"], font=FONTS["ui_b"]).pack(side="left")
+        elif (self.spec.id, f.key) in LINKED:
+            ttk.Label(cell, text=" auto", foreground=C["accent"], font=FONTS["small"]).pack(side="left")
         default = f.default_for(self.app.std.get())
         if f.kind == "choice":
             var = tk.StringVar(value=default)
@@ -438,9 +592,7 @@ class CalcTab(ttk.Frame):
             style = f"{self.spec.id}_{f.key}.TCombobox"
             w.configure(style=style, postcommand=lambda w=w, st=style, n=longest: ttk.Style(w).configure(
                 st, postoffset=(0, 0, max(0, n - w.winfo_width()), 0)))
-            w.bind("<MouseWheel>", lambda e: "break")  # don't change value while scrolling form
-            w.bind("<Button-4>", lambda e: "break")
-            w.bind("<Button-5>", lambda e: "break")
+            wheel_scrolls_form(w)
         elif f.kind == "bool":
             var = tk.BooleanVar(value=bool(default))
             w = ttk.Checkbutton(form, variable=var)
@@ -448,9 +600,11 @@ class CalcTab(ttk.Frame):
             var = tk.StringVar(value="" if default is None else str(default))
             w = ttk.Entry(form, textvariable=var, width=14, justify="right")
         w.grid(row=row, column=1, sticky="we", pady=3)
-        ttk.Label(form, text=f.unit, foreground=C["muted"]).grid(row=row, column=2, sticky="w", padx=(5, 0))
+        unit = ttk.Label(form, text=f.unit, foreground=C["muted"])
+        unit.grid(row=row, column=2, sticky="w", padx=(5, 0))
         self.vars[f.key] = var
         self.widgets[f.key] = w
+        self.cells[f.key] = cell
         text = explain(self.spec.id, f.key) or f.help
         status = text or (f"{f.label} ({f.unit})" if f.unit else f.label)
         for wid in (lbl, w):
@@ -462,32 +616,108 @@ class CalcTab(ttk.Frame):
         for f in self.spec.fields:
             w = self.widgets[f.key]
             if type(w) is ttk.Entry:
-                w.configure(style="TEntry")
+                w.configure(style=f"{self.marks[f.key]}.TEntry" if f.key in self.marks else "TEntry")
             raw = self.vars[f.key].get()
             try:
-                if f.kind == "choice":
+                if f.kind in ("choice", "racktypes"):
                     vals[f.key] = raw
                 elif f.kind == "bool":
                     vals[f.key] = bool(raw)
                 elif f.kind == "optfloat":
-                    vals[f.key] = float(str(raw).replace(",", "")) if str(raw).strip() else None
+                    vals[f.key] = float(str(raw).replace(",", "").strip().rstrip("%")) if str(raw).strip() else None
                 elif f.kind == "int":
-                    vals[f.key] = int(float(str(raw).replace(",", "")))
+                    vals[f.key] = int(float(str(raw).replace(",", "").strip().rstrip("%")))
                 else:
-                    vals[f.key] = float(str(raw).replace(",", ""))
+                    vals[f.key] = float(str(raw).replace(",", "").strip().rstrip("%"))
             except ValueError:
                 if type(w) is ttk.Entry:
                     w.configure(style="Error.TEntry")
                     if not quiet:  # don't move focus into a hidden tab during the chain
                         w.focus_set()
-                raise ValueError(f"'{f.label}' must be a number (got '{raw}').") from None
+                raise ValueError(f"'{f.label}' must be a number (got '{raw}')." if str(raw).strip() else
+                                 f"'{f.label}' is blank: enter a number.") from None
         return vals
+
+    # ---------------------------------------------------------------
+    def show_marks(self, text: str, need: list[str], also: str = "") -> None:
+        """Colour the fields that solve a remark, and the example values that still have to be confirmed."""
+        self.clear_marks()
+        rv = self.app.result_tab.review
+        todo = [v.field.key for v in rv.to_confirm if v.calc == self.spec.id] if rv else []
+        self.marks = {**dict.fromkeys(todo, "open"), **dict.fromkeys(need, "need")}
+        self.need_vars = [(self.vars[k], self.vars[k].trace_add("write", lambda *_, k=k: self._marked_changed(k))) for k in self.marks]
+        for k in self.marks:
+            self._paint(k)
+        for w in self.note.winfo_children():
+            w.destroy()
+        bg = C["warn_bg"]
+        top = tk.Frame(self.note, background=bg)
+        top.pack(fill="x", padx=8, pady=(5, 0))
+        ttk.Button(top, text="✕", width=2, style="Small.TButton", command=self.clear_marks).pack(side="right", anchor="n")
+        ttk.Button(top, text="‹ Result", style="Small.TButton", command=lambda: self.app.nb.select(self.app.result_tab)).pack(
+            side="right", anchor="n", padx=6)
+        self.note_text = tk.Label(top, text=text, font=FONTS["ui"], background=bg, foreground=C["warn"], justify="left", anchor="w", width=1)
+        self.note_text.pack(side="left", fill="x", expand=True)
+        self.note_text.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(e.width - 4, 60)))
+        key = tk.Frame(self.note, background=bg)
+        key.pack(fill="x", padx=8, pady=(3, 5))
+        for kind, label in (("need", "change or enter one of these"), ("open", "example value: confirm or change")):
+            if kind in self.marks.values():
+                tk.Label(key, text="   ", background=C[kind], highlightthickness=1, highlightbackground=C["mark"]).pack(side="left")
+                tk.Label(key, text=label, font=FONTS["small"], background=bg, foreground=C["muted"]).pack(side="left", padx=(4, 12))
+        if also:
+            tk.Label(self.note, text=f"Also coloured in: {also}", font=FONTS["small"], background=bg, foreground=C["muted"],
+                     anchor="w").pack(fill="x", padx=8, pady=(0, 5))
+        self.note.pack(fill="x", pady=(2, 6), before=self.shared)
+
+    def _paint(self, key: str) -> None:
+        """Show the colour of one field, or its normal look if it has none."""
+        w, kind = self.widgets[key], self.marks.get(key)
+        pre = f"{kind}." if kind else ""
+        if type(w) is ttk.Entry:
+            w.configure(style=pre + "TEntry")
+        elif isinstance(w, ttk.Combobox):
+            bg = [("readonly", C[kind] if kind else "#ffffff")]
+            fg = [("readonly", C["text"])]  # the theme shows a focused one in white
+            ttk.Style(w).map(str(w.cget("style")), fieldbackground=bg, selectbackground=bg, foreground=fg, selectforeground=fg)
+        elif isinstance(w, ttk.Checkbutton):
+            w.configure(style=pre + "TCheckbutton")
+        if key in self.cells:
+            self.cells[key].configure(style=pre + "TFrame")
+            for lbl in self.cells[key].winfo_children():
+                lbl.configure(style=pre + "TLabel")
+
+    def _marked_changed(self, key: str) -> None:
+        """An example value that was changed is no longer open. Fields of the remark stay until it is solved."""
+        if self.marks.get(key) == "open":
+            del self.marks[key]
+            self._paint(key)
+
+    def clear_marks(self) -> None:
+        for var, trace in getattr(self, "need_vars", ()):
+            var.trace_remove("write", trace)
+        self.need_vars = []
+        keys, self.marks = list(self.marks), {}
+        for k in keys:
+            self._paint(k)
+        self.note.pack_forget()
+
+    def keep_marks(self, need: list[str]) -> None:
+        """Only these fields still have to be changed for the remark."""
+        for k in [k for k, kind in self.marks.items() if kind == "need" and k not in need]:
+            del self.marks[k]
+            self._paint(k)
+
+    def solved(self) -> None:
+        """The remark is gone: say so, and leave only the values still to confirm coloured."""
+        self.keep_marks([])
+        self.note_text.configure(text="✔ Solved.", foreground=C["ok"])
 
     def set_value(self, key: str, value) -> None:
         if key not in self.vars:
             return
         if isinstance(value, float):
-            value = round(value, 2)
+            value = link_round(value)
         if str(self.vars[key].get()) == str(value):
             return  # unchanged: don't trigger a live recalculation
         self.vars[key].set(value)
@@ -535,6 +765,8 @@ class CalcTab(ttk.Frame):
         if self._live_after:  # an explicit calculation replaces a pending live one
             self.after_cancel(self._live_after)
             self._live_after = None
+        if self.spec.id == "ups" and self.vars["scope"].get() in LOOP_SCOPES:
+            self.app.pull_ups_loads()
         try:
             vals = self.values(quiet)
             res = self.spec.run(vals, self.app.std.get())
@@ -543,10 +775,11 @@ class CalcTab(ttk.Frame):
             self.card.update_result(None, str(exc))
             self.calcbar.error(str(exc))
             self.app.status(f"⚠ {self.spec.title}: {exc}")
+            self.app.result_tab.schedule()
             if not quiet:
                 messagebox.showerror(self.spec.title, str(exc), parent=self)
             return None
-        self.result, self.error = res, ""
+        self.result, self.error, self.used = res, "", vals
         self._calculating = True  # writing the result back must not trigger another run
         try:
             if self.spec.id == "psychro":  # show the calculated value in the read-only field
@@ -608,7 +841,12 @@ class BomTab(ttk.Frame):
                   font=FONTS["h1"]).pack(side="left")
         ttk.Button(top, text="Export CSV…", command=self.export_csv).pack(side="right")
         ttk.Button(top, text="Refresh", command=self.refresh).pack(side="right", padx=4)
-        ttk.Label(self, text="Collected from every calculated tab. Use 'Run full design' "
+        cb = ttk.Checkbutton(top, text="Include Capacity and Racks tabs", variable=app.extra_tabs,
+                             command=self.refresh)
+        cb.pack(side="right", padx=(0, 12))
+        tip(cb, "The Capacity and Racks tabs are separate studies with their own example equipment. "
+                "Tick this to add them to the material list and the exported report.")
+        ttk.Label(self, text="Collected from the design tabs. Use 'Run full design' "
                              "to calculate all tabs in sequence.", foreground="#555").pack(anchor="w", pady=4)
         frame = ttk.Frame(self)
         frame.pack(fill="both", expand=True)
@@ -622,12 +860,22 @@ class BomTab(ttk.Frame):
         self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
 
+    # where a product picked in the design wizard belongs in the list
+    PRODUCT_ITEMS = {"ups": r"UPS modules", "battery": r"Battery (?!cabinets|monitoring)", "cooling": r"CRAH / CRAC",
+                     "chiller": r"Chillers", "generator": r"Diesel generator set",
+                     "transformer": r"Distribution transformer", "fire": r"Agent cylinders"}
+
     def rows(self, raw: bool = False):
-        for cid in CHAIN + [c.id for c in CALCS if c.id not in CHAIN] + ["capacity"]:
+        chosen = ([(self.PRODUCT_ITEMS[cat], p) for cat, p in self.app.design.products.items()]
+                  if self.app.design and self.app._design_current() else [])
+        for cid in CHAIN + [c.id for c in CALCS if c.id not in CHAIN] + (
+                ["capacity"] if self.app.extra_tabs.get() else []):
             res = self.app.results.get(cid)
             if res:
                 for b in res.bom:
-                    yield (b.group, b.item, b.qty if raw else fmt(b.qty), b.unit, b.spec)
+                    model = next((p.label for item, p in chosen if re.match(item, b.item)), "")
+                    yield (b.group, b.item, b.qty if raw else fmt(b.qty), b.unit,
+                           f"{model}; {b.spec}" if model else b.spec)
 
     def refresh(self):
         self.tree.delete(*self.tree.get_children())
@@ -735,22 +983,27 @@ class App(tk.Tk):
         super().__init__()
         from .splash import Splash, draw_logo, icon_image
         self._splash = None
-        if splash:  # dark-blue ZCALC start-up screen while the tabs are built
+        if splash:  # dark-blue DEC start-up screen while the tabs are built
             self.withdraw()
             self._splash = Splash(self, __version__)
-        self.title(f"ZCALC — Datacenter Engineering Calculator v{__version__}")
+        self.title(f"DEC — Datacenter Engineering Calculator v{__version__}")
         self._icon = icon_image(self)
         self.iconphoto(True, self._icon)
         self.geometry("1400x860")
-        self.minsize(1240, 640)  # room for every tab label
+        self.minsize(1240, 640)  # room for the input column, results and header
         self.std = tk.StringVar(value="IEC")
         self.autolink = tk.BooleanVar(value=True)
         self.live = tk.BooleanVar(value=True)  # recalculate as inputs change
+        self.extra_tabs = tk.BooleanVar(value=False)  # Capacity / Racks in the BOM and report
+        self.design = None  # last design applied from the wizard
+        self._wizard = None
+        self.wizard_state: dict = {}  # answers and picks, kept while the app runs
         self.batch = False  # True while many fields are set at once (full design, standard switch)
         self.results: dict[str, Result] = {}
         # Last value auto-link wrote into each (tab, field). A field whose value no longer
         # matches was typed by the user and is not overwritten until it is cleared.
         self._linked: dict[tuple[str, str], float] = {}
+        self._check: tuple | None = None  # (remark clicked in the Result tab, tabs with coloured fields)
         init_fonts(self)
         self._style()
         self._progress("interface", 0.08)
@@ -763,7 +1016,7 @@ class App(tk.Tk):
         logo = tk.Canvas(bar, width=42, height=42, background=C["header"], highlightthickness=0)
         logo.pack(side="left", padx=(0, 12), before=titles)
         draw_logo(logo, 1, 1, 40)
-        tk.Label(titles, text="ZCALC", font=FONTS["app"],
+        tk.Label(titles, text="DEC", font=FONTS["app"],
                  foreground=C["header_fg"], background=C["header"]).pack(anchor="w")
         tk.Label(titles, text=f"Datacenter Engineering Calculator  ·  v{__version__}",
                  font=FONTS["small"], foreground=C["header_muted"],
@@ -772,6 +1025,10 @@ class App(tk.Tk):
                    command=self.export_html).pack(side="right")
         ttk.Button(bar, text="▶▶ Run full design", style="Accent.TButton",
                    command=self.run_chain).pack(side="right", padx=8)
+        wb = ttk.Button(bar, text="Design wizard…", style="Accent.TButton", command=self.open_wizard)
+        wb.pack(side="right")
+        tip(wb, "Answer a few questions (racks, load, UPS runtime, N / N+1 / 2N) and get UPS, battery, "
+                "cooling, generator and transformer options.")
         opts = tk.Frame(bar, background=C["header"])
         opts.pack(side="right", padx=(0, 18))
         row = tk.Frame(opts, background=C["header"])
@@ -808,12 +1065,16 @@ class App(tk.Tk):
                  foreground=C["text"], background=C["panel"], padx=10, pady=3).pack(side="right")
 
         # ---- tabs, grouped by discipline (group names are inactive tabs)
-        self.nb = ttk.Notebook(self)
-        self.nb.pack(fill="both", expand=True, padx=8, pady=(8, 6))
+        bar = tk.Frame(self, background=C["bg"])  # filled below, once all tabs exist
+        bar.pack(fill="x", padx=8, pady=(6, 0))
+        self.nb = ttk.Notebook(self, style="Pages.TNotebook")
+        self.nb.pack(fill="both", expand=True, padx=8, pady=(0, 6))
         self.tabs: dict[str, CalcTab] = {}
         for i, spec in enumerate(CALCS):
             self._progress(f"{spec.title.split(' —')[0]}", 0.10 + 0.60 * i / len(CALCS))
             self.tabs[spec.id] = CalcTab(self.nb, spec, self)
+        self.tabs["battery"].share(self.tabs["ups"], "scope", "battery_basis")
+        self.tabs["cooling"].share(self.tabs["liquid"], "use")
         self._progress("capacity planner", 0.72)
         from .capacity_tab import CapacityTab
         self.capacity = CapacityTab(self.nb, self)
@@ -821,26 +1082,49 @@ class App(tk.Tk):
         from .rack_tab import RackTab
         self.racktab = RackTab(self.nb, self)
         self.bom = BomTab(self.nb, self)
+        from .result_tab import ResultTab
+        self.result_tab = ResultTab(self.nb, self)
         ref = ttk.Frame(self.nb, padding=8)
         txt = make_output(ref)
         txt.insert("1.0", GLOSSARY + REFERENCE)
         txt.configure(state="disabled")
         txt.frame.pack(fill="both", expand=True)  # type: ignore[attr-defined]
-        layout = [("ELECTRICAL", ["power", "load", self.racktab, "ups", "battery", "generator", "transformer",
-                                  "cable"]),
-                  ("MECHANICAL", ["cooling", "psychro", "lighting"]),
-                  ("SAFETY", ["earthing", "fire"]),
-                  ("DESIGN", [self.capacity, self.bom]),
-                  ("TOOLS", ["convert", ref])]
-        names = {self.capacity: "Capacity", self.bom: "BOM", ref: "Formulas", self.racktab: "Racks"}
-        for group, items in layout:  # tabs ordered by discipline
+        # row 1: the design inputs in calculation order; row 2: what comes out, then the stand-alone tools at the end
+        layout = [("DESIGN", ["load", "ups", "battery", "cooling", "liquid", "lighting", "generator", "transformer", "cable",
+                              "earthing", "fire"]),
+                  ("RESULTS", [self.result_tab, "uptime", "energy", "genstep", "cost", self.bom]),
+                  ("TOOLS", ["power", "convert", "psychro", self.racktab, self.capacity, ref])]
+        names = {self.capacity: "Capacity", self.bom: "BOM", self.result_tab: "✔ Result", ref: "Formulas", self.racktab: "Racks"}
+        self.tab_buttons: dict[str, tk.Button] = {}  # page → its button; two rows, by discipline
+        rows = [tk.Frame(bar, background=C["bg"]) for _ in range(2)]
+        for row in rows:
+            row.pack(fill="x", pady=1)
+        for group, items in layout:
+            row = tk.Frame(rows[0 if group == "DESIGN" else 1], background=C["bg"])
+            row.pack(side="right" if group == "TOOLS" else "left")
+            name = tk.Label(row, text=group, font=FONTS["group"], background=C["bg"], foreground=C["muted"], anchor="w",
+                            width=0 if group == "TOOLS" else 8)
+            name.pack(side="left", padx=(2, 4))
+            tip(name, {"DESIGN": "Enter your data here, from left to right. Each tab passes its result on to the next ones.",
+                       "RESULTS": "What the design gives: checks, uptime, energy, cost and material list.",
+                       "TOOLS": "Converters and separate studies. What you enter here does not change the design."}[group])
             for it in items:
                 w = self.tabs[it] if isinstance(it, str) else it
-                self.nb.add(w, text=SHORT.get(it, it) if isinstance(it, str) else names[it])
-        self.nb.select(self.tabs["power"])
+                text = SHORT.get(it, it) if isinstance(it, str) else names[it]
+                self.nb.add(w, text=text)
+                b = tk.Button(row, text=text, font=FONTS["ui"], relief="flat", borderwidth=0, padx=8, pady=3,
+                              highlightthickness=1, highlightbackground=C["border"], highlightcolor=C["accent"],
+                              cursor="hand2", command=lambda w=w: self.nb.select(w))
+                b.pack(side="left", padx=(0, 2))
+                self.tab_buttons[str(w)] = b
+        self.nb.bind("<<NotebookTabChanged>>", lambda _e: self._mark_tab())
+        self.nb.enable_traversal()  # Ctrl+Tab still goes through all pages
+        self._mark_tab()
+        self.nb.select(self.tabs["load"])
 
         menu = tk.Menu(self)
         fm = tk.Menu(menu, tearoff=False)
+        fm.add_command(label="Design wizard…", command=self.open_wizard)
         fm.add_command(label="Run full design", command=self.run_chain)
         fm.add_command(label="Export report (HTML)…", command=self.export_html)
         fm.add_command(label="Export BOM (CSV)…", command=self.bom.export_csv)
@@ -849,6 +1133,11 @@ class App(tk.Tk):
         menu.add_cascade(label="File", menu=fm)
         hm = tk.Menu(menu, tearoff=False)
         hm.add_command(label="About", command=self.about)
+        view = tk.Menu(menu, tearoff=0)
+        view.add_command(label="Full screen", accelerator="F11", command=lambda: toggle_full_screen(self))
+        menu.add_cascade(label="View", menu=view)
+        self.bind("<F11>", lambda _e: toggle_full_screen(self))
+        self.bind("<Escape>", lambda _e: escape(self, close=False))
         menu.add_cascade(label="Help", menu=hm)
         self.config(menu=menu)
 
@@ -901,9 +1190,18 @@ class App(tk.Tk):
         st.map("TEntry", fieldbackground=[("readonly", C["readonly"])],
                foreground=[("readonly", C["muted"])])
         st.configure("Error.TEntry", fieldbackground="#ffcdd2")
+        for kind in ("need", "open"):  # fields coloured from the Result tab
+            for w in ("TFrame", "TLabel", "TCheckbutton"):
+                st.configure(f"{kind}.{w}", background=C[kind])
+            st.map(f"{kind}.TCheckbutton", background=[("active", C[kind])])
+            st.configure(f"{kind}.TEntry", fieldbackground=C[kind], bordercolor=C["mark"], lightcolor=C["mark"])
+            st.map(f"{kind}.TEntry", fieldbackground=[("readonly", C[kind])], foreground=[("readonly", C["text"])])
         st.configure("TCombobox", fieldbackground="#ffffff", padding=(4, 2))
         st.map("TCombobox", fieldbackground=[("readonly", "#ffffff")])
         st.configure("TCheckbutton", background=C["bg"])
+        st.layout("Pages.TNotebook.Tab", [])  # the pages are chosen with the buttons above
+        st.configure("Muted.TLabel", foreground=C["muted"], background=C["bg"], font=FONTS["small"])
+        st.configure("Pages.TNotebook", background=C["bg"], borderwidth=0, tabmargins=(0, 0, 0, 0))
         st.configure("TNotebook", background=C["bg"], borderwidth=0, tabmargins=(0, 0, 0, 0))
         st.configure("TNotebook.Tab", padding=(9, 5), font=FONTS["ui"], background="#e4e8ee",
                      foreground=C["text"], bordercolor=C["border"])
@@ -942,6 +1240,13 @@ class App(tk.Tk):
         self.run_chain(quiet=True, select=False)
         self.status(f"Standard switched to {new}; all tabs recalculated.")
 
+    def _mark_tab(self) -> None:
+        current = self.nb.select()
+        for page, b in self.tab_buttons.items():
+            on = page == current
+            b.configure(background=C["accent"] if on else "#e4e8ee", foreground="#ffffff" if on else C["text"],
+                        activebackground=C["accent"] if on else C["panel"], activeforeground="#ffffff" if on else C["text"])
+
     def on_result(self, cid: str, res: Result) -> None:
         self.results[cid] = res
         if self.autolink.get():
@@ -949,12 +1254,69 @@ class App(tk.Tk):
                 if src == cid and key in res.links:
                     for dst, fkey in targets:
                         self._push_link(dst, fkey, res.links[key])
+        self._check_solved(cid)
         self.bom.refresh()
+        self.result_tab.schedule()
+
+    def open_check(self, check) -> None:
+        """Open the tab where a remark of the Result tab can be solved, with the fields for it coloured."""
+        self.clear_check()
+        need: dict[str, list[str]] = {}
+        for cid, key in check.fields:
+            if key not in self.tabs[cid].unused:  # greyed out: it has no effect with the present choices
+                need.setdefault(cid, []).append(key)
+        first = next(iter(need), check.calc)
+        if need:
+            self._check = (check, list(need))
+            names = {c: SHORT[c] for c in need}
+            for cid, keys in need.items():
+                self.tabs[cid].show_marks(("" if cid == check.calc else f"{SHORT[check.calc]}: ") + check.text, keys,
+                                          ", ".join(n for c, n in names.items() if c != cid))
+        self.open_field(first, need[first][0] if need else "")
+
+    def clear_check(self) -> None:
+        for tab in self.tabs.values():
+            tab.clear_marks()
+        self._check = None
+
+    def _check_solved(self, cid: str) -> None:
+        """After a calculation of ``cid``: is the remark that was clicked gone?"""
+        if not self._check or self._check[0].calc != cid:
+            return
+        check, tabs = self._check
+        now = ""
+        if check.rule:
+            now = "" if check.level == "error" else next((w for w in self.results[cid].warnings if re.search(check.rule, w)), "")
+            gone = not now
+        else:  # a value typed over a linked one: solved when it is the linked value again
+            at = check.fields[0]
+            gone = any(at in targets and src in self.results and self._num(self.tabs[cid].vars[at[1]].get()) == link_round(self.results[src].links[k])
+                       for (src, k), targets in LINKS.items() if src in self.results and k in self.results[src].links)
+        if gone:
+            for c in tabs:
+                self.tabs[c].solved()
+            self._check = None
+        elif now:  # still there, perhaps for fewer fields: a price that was entered is done
+            left = hints.fields(cid, now)
+            for c in tabs:
+                self.tabs[c].keep_marks([k for t, k in left if t == c])
+                self.tabs[c].note_text.configure(text=("" if c == cid else f"{SHORT[cid]}: ") + now)
+
+    def open_field(self, cid: str, key: str = "") -> None:
+        """Show a tab and, if given, the input ``key`` in it."""
+        tab = self.tabs[cid]
+        self.nb.select(tab)
+        if key:
+            self.update_idletasks()
+            w = tab.widgets[key]
+            y, height = w.winfo_rooty() - tab.scroll.inner.winfo_rooty(), max(1, tab.scroll.inner.winfo_height())
+            tab.scroll.canvas.yview_moveto(max(0, y - 80) / height)
+            w.focus_set()
 
     @staticmethod
     def _num(v):
         try:
-            return round(float(str(v).replace(",", "")), 2)
+            return link_round(float(str(v).replace(",", "")))
         except (TypeError, ValueError):
             return None
 
@@ -967,13 +1329,107 @@ class App(tk.Tk):
         last = self._linked.get((dst, fkey))
         if last is not None and cur and self._num(cur) != last:
             return  # manual override: keep the user's number
+        if isinstance(value, float) and any(f.key == fkey and f.kind == "int" for f in tab.spec.fields):
+            value = int(value)
         tab.set_value(fkey, value)
         self._linked[(dst, fkey)] = self._num(tab.vars[fkey].get())
+
+    def pull_ups_loads(self) -> None:
+        """Bring the loads of later tabs to the UPS tab again: "Example values" there resets them to 0."""
+        if self.autolink.get():
+            for (src, key), targets in LINKS.items():
+                for dst, fkey in targets:
+                    if dst == "ups" and fkey in UPS_LOOP and src in self.results:
+                        self._push_link(dst, fkey, self.results[src].links[key])
+
+    def open_wizard(self) -> None:
+        from .wizard import DesignWizard
+        if self._wizard is not None and self._wizard.winfo_exists():
+            self._wizard.deiconify()
+            self._wizard.lift()
+            return
+        self._wizard = DesignWizard(self)
+
+    def kept_inputs(self) -> dict:
+        """The user's prices and failure data, for the wizard; empty or wrong entries keep the default."""
+        out = {}
+        for cid, key in USER_KEPT:
+            if (cid, key) == ("uptime", "tier"):
+                out[cid, key] = self.tabs[cid].vars[key].get()
+                continue
+            try:
+                val = float(str(self.tabs[cid].vars[key].get()).replace(",", "").strip().rstrip("%"))
+            except ValueError:
+                continue
+            whole = any(f.key == key and f.kind == "int" for f in self.tabs[cid].spec.fields)
+            out[cid, key] = int(val) if whole else val
+        return out
+
+    def apply_design(self, d) -> None:
+        """Fill the design tabs from a wizard design and calculate them."""
+        if self.std.get() != d.std:
+            self.std.set(d.std)
+            self._std_changed()
+        self.batch = True
+        try:
+            for cid, vals in d.values.items():
+                for key, val in vals.items():
+                    if (cid, key) in USER_KEPT:
+                        continue
+                    # not set_value(): it rounds to 2 decimals, and 0.285 L/kWh must stay 0.285
+                    self.tabs[cid].vars[key].set("" if val is None else val)
+        finally:
+            self.batch = False
+        # Forget earlier manual overrides. Inputs the design sets itself are marked with a value
+        # that never matches, so auto-link leaves them alone.
+        for targets in LINKS.values():
+            for dst, fkey in targets:
+                self._linked[(dst, fkey)] = (float("nan") if (dst, fkey) in d.fixed
+                                             else self._num(self.tabs[dst].vars[fkey].get()))
+        self.design = d
+        self.run_chain()
+        self.status(f"Design applied: {d.answers['racks']} racks, {d.answers['method']}. "
+                    "Every tab shows its calculation; the material list is in the BOM tab.")
+
+    def diagram(self):
+        """(end-to-end diagram of the tabs, "") or (None, why there is none)."""
+        from .. import diagram as dg
+        if self._design_current():
+            return dg.build(self.design), ""  # with the products picked in the wizard
+        need = [*dg.NEEDED, "liquid"]
+        missing = [SHORT[c] for c in need if self.tabs[c].error or self.tabs[c].result is None]
+        if missing:
+            return None, f"No diagram yet. Press Run full design, or correct: {', '.join(missing)}."
+        results = {c: t.result for c, t in self.tabs.items() if t.result is not None and not t.error}
+        return dg.build(dg.from_tabs({c: self.tabs[c].used for c in results}, results)), ""
+
+    def _design_current(self) -> bool:
+        """True while the tabs still hold the inputs of the wizard design."""
+        if self.design is None or self.design.std != self.std.get():
+            return False
+
+        def same(cur, val) -> bool:
+            if val is None:
+                return not str(cur).strip()
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return self._num(cur) == self._num(val)
+            return cur == val
+        return all(same(self.tabs[cid].vars[k].get(), v)
+                   for cid, vals in self.design.values.items() for k, v in vals.items()
+                   if (cid, k) != ("psychro", "rh_pct") and (cid, k) not in USER_KEPT)  # that tab writes its result there
 
     def run_chain(self, quiet: bool = False, select: bool = True):
         failed = []
         self.batch = True  # linked values set below must not queue live recalculations
+        ups = self.tabs["ups"].vars
         try:
+            if ups["scope"].get() in LOOP_SCOPES and self.autolink.get():
+                for _ in range(MAX_ROUNDS):  # the UPS load depends on later tabs: repeat until it is stable
+                    before = [ups[k].get() for k in UPS_LOOP]
+                    for cid in CHAIN[:CHAIN.index("generator") + 1]:
+                        self.tabs[cid].calculate(quiet=True)
+                    if before == [ups[k].get() for k in UPS_LOOP]:
+                        break
             for cid in CHAIN + [c.id for c in CALCS if c.id not in CHAIN]:
                 tab = self.tabs[cid]
                 if tab.calculate(quiet=True) is None:
@@ -993,9 +1449,10 @@ class App(tk.Tk):
                                    parent=self)
         warns = sum(len(r.warnings) for r in self.results.values())
         self.status(f"Full design calculated: {len(self.results)} tabs, {warns} warning(s). "
-                    "See 'Bill of Materials'.")
+                    "The Result tab shows what to check; the material list is in BOM.")
         if select:
-            self.nb.select(self.bom)
+            self.nb.select(self.result_tab)
+            self.result_tab.refresh()
 
     def export_html(self):
         if not self.results:
@@ -1005,11 +1462,21 @@ class App(tk.Tk):
                                             filetypes=[("HTML", "*.html"), ("Text", "*.txt")])
         if not path:
             return
-        order = [cid for cid in CHAIN + [c.id for c in CALCS] + ["capacity", "racks"] if cid in self.results]
-        order = list(dict.fromkeys(order))
+        extra = ["capacity", "racks"] if self.extra_tabs.get() else []
+        order = list(dict.fromkeys(c for c in CHAIN + [c.id for c in CALCS] + extra if c in self.results))
+        results = [self.results[c] for c in order]
+        svg = ""
+        if self._design_current():  # not once the tabs were changed after the wizard
+            # prices and failure data may have been changed since: show the values of the tabs
+            self.design.results.update({c: self.results[c] for c in ("energy", "uptime", "cost") if c in self.results})
+            results.insert(0, self.design.summary())
+        dg = self.diagram()[0]
+        if dg:
+            from ..diagram import to_svg
+            svg = f"<section><h2>End-to-end diagram</h2>{to_svg(dg)}</section>"
         stamp = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
         if path.endswith(".txt"):
-            body = "\n\n".join(self.results[c].to_text() for c in order) + "\n\n" + REFERENCE
+            body = "\n\n".join(r.to_text() for r in results) + "\n\n" + REFERENCE
             Path(path).write_text(body, encoding="utf-8")
         else:
             import html as _h
@@ -1020,7 +1487,7 @@ class App(tk.Tk):
                    f"<th>Qty</th><th>Unit</th><th>Specification</th></tr>{bom_rows}</table></section>")
             doc = (HTML_HEAD.format(title="Datacenter Design Calculation Report",
                                     subtitle=f"Standard basis: {self.std.get()} — generated {stamp}")
-                   + "".join(self.results[c].to_html() for c in order) + bom
+                   + svg + "".join(r.to_html() for r in results) + bom
                    + f"<section><pre>{_h.escape(REFERENCE)}</pre></section></body></html>")
             Path(path).write_text(doc, encoding="utf-8")
             if messagebox.askyesno("Export", "Report saved. Open it in the browser?", parent=self):
@@ -1029,9 +1496,10 @@ class App(tk.Tk):
 
     def about(self):
         messagebox.showinfo(
-            "About ZCALC", f"ZCALC — Datacenter Engineering Calculator v{__version__}\n\n"
+            "About DEC", f"DEC — Datacenter Engineering Calculator v{__version__}\n\n"
             "Electrical, UPS, battery, generator, transformer, cable, cooling, psychrometrics, "
-            "earthing, fire suppression and lighting calculations, with full calculation base.\n\n"
+            "earthing, fire suppression and lighting calculations, plus liquid cooling, generator load steps, yearly PUE and "
+            "water, uptime and cost, with full calculation base.\n\n"
             "Preliminary design tool. Verify results against current codes, local regulations "
             "and manufacturer data.", parent=self)
 

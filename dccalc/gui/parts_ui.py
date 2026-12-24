@@ -52,6 +52,19 @@ class Tooltip:
             self.tip = None
 
 
+def toggle_full_screen(win: tk.Misc) -> None:
+    win.attributes("-fullscreen", not win.attributes("-fullscreen"))
+
+
+def escape(win: tk.Misc, close: bool = True) -> str:
+    """Escape leaves full screen first; pressed again it closes the window."""
+    if win.attributes("-fullscreen"):
+        win.attributes("-fullscreen", False)
+    elif close:
+        win.destroy()
+    return "break"
+
+
 def tip(widget: tk.Widget, text: str) -> None:
     if text:
         Tooltip(widget, text)

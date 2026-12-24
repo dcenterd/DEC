@@ -26,9 +26,21 @@ worked example. Below is the condensed formula sheet.
 ----------------------------------------------------------------------------
   Connected IT       P_conn = racks × kW/rack
   Design IT          P_IT = P_conn × diversity × (1 + growth)
-  Facility power     P_fac = P_IT × PUE         DCiE = 1/PUE × 100 %
+  Total load         P_tot = P_IT × PUE         DCiE = 1/PUE × 100 %
   Energy / cost      E = P × 8760 h ;  Cost = E × tariff ;  CO₂ = E × EF
   Density            W/m² = P_IT × 1000 / area ; W/ft² = W/m² / 10.764
+
+2a. LIQUID COOLING, YEARLY PUE, UPTIME, LOAD STEPS, COST
+----------------------------------------------------------------------------
+  Coolant flow       V = Q / (ρ × cp × ΔT)      PG25, 10 K → 1.5 L/min per kW
+  Free cooling       share = (T_return − T_reachable) / ΔT , between 0 and 1
+  Yearly PUE         PUE = Σ total kWh / Σ IT kWh   over the hours of a weather year
+  Tower water        1.48 L per kWh of heat × CoC / (CoC − 1) ;  WUE = L / IT kWh
+  Unavailability     U = MTTR / (MTBF + MTTR) ;  downtime = U × 8760 h
+  Spare units        U = P(fewer than n of m work) + β × U_unit   (β = common cause)
+  Two sides (2N)     U = U_side² + β × U_unit
+  Voltage dip        ΔU = X'd × s / (1 + X'd × s) ,  s = step kVA / running kVA
+  Present value      PV = Σ C × (1 + e)^(y−1) / (1 + d)^y
 
 3. UPS
 ----------------------------------------------------------------------------

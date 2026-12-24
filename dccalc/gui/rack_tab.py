@@ -599,6 +599,7 @@ class RackTab(ttk.Frame):
         if not res:
             return
         load = self.app.tabs["load"]
+        load.set_value("rack_types", "")
         load.set_value("racks", len(self.racks))
         load.set_value("kw_per_rack", round(float(res.links["avg_kw"]), 2))
         self.app.status(f"IT Load tab set to {len(self.racks)} racks × {fmt(res.links['avg_kw'])} kW "

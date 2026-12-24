@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for testing ZCALC! The more exact the inputs, the faster the fix.
+        Thanks for testing DEC! The more exact the inputs, the faster the fix.
         Tip: **Copy** (bottom of each tab) copies the full calculation — paste it below.
   - type: dropdown
     id: tab
@@ -40,7 +40,7 @@ body:
   - type: textarea
     id: actual
     attributes:
-      label: What ZCALC showed
+      label: What DEC showed
       description: Result, warning or error text. Screenshots help — drag them in here.
     validations:
       required: true
